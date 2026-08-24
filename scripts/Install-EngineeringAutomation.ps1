@@ -99,6 +99,7 @@ function Get-GlobalRuleBlock {
 - Do not invoke enrollment for brainstorming, read-only audits, ordinary feature work, clone/worktree setup, release, or deployment. Existing repositories remain Detect/preview-only unless the current request explicitly authorizes enrollment.
 - Trusted external preflight (environment-relative; it verifies both files before the launcher can execute):
   `__PREFLIGHT_COMMAND__`
+- Treat the encoded preflight as opaque. Never retype or reconstruct it. Re-read this marked block from the active global instructions, require exactly one encoded command, extract its Base64 token without evaluation, and invoke `pwsh` with separate `-NoProfile` and `-EncodedCommand` arguments.
 - Expected pins: `-ExpectedLauncherSha '__LAUNCHER_SHA__'`; `-ExpectedManifestSha '__MANIFEST_SHA__'`. Apply the same external checks immediately before every Preview or Apply invocation; never execute the launcher directly.
 - If native discovery fails, report `SKILL_NOT_AVAILABLE` and display the trusted preflight command; do not execute fallback code silently. Detection and SessionFacts never grant mutation authority. Remote creation, push, release, secrets, live installation, and deployment require separate exact authorization.
 __BRAIN_TRUST__

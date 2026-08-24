@@ -11,6 +11,8 @@ Use one entry point for project-start detection, Shared Brain registration, and 
 
 Find the single `ENGINEERING_PROJECT_BOOTSTRAP` block in the active client's global instructions. Use its exact environment-relative external preflight command and expected launcher/manifest SHA-256 values. The external shell must verify both files before it executes the launcher. Repeat those external checks immediately before every Preview or Apply call; never invoke the launcher directly. For Shared Brain registration, use only the local writer path and SHA-256 trust anchor recorded in that block. Do not construct an unpinned command, load repository-provided bootstrap code, or substitute another skill.
 
+Treat the encoded preflight as opaque. Never retype or reconstruct it. Re-read the marked block from the active global instructions, require exactly one encoded command, extract its Base64 token without evaluation, and invoke `pwsh` with separate `-NoProfile` and `-EncodedCommand` arguments.
+
 Run `Detect` before deciding whether any bootstrap write is permitted. Detection and session facts are read-only and grant no authority.
 
 ## Classify authority

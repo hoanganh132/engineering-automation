@@ -218,6 +218,15 @@ try {
         Assert-Equal ([regex]::Matches($codexRules, '<!-- ENGINEERING_PROJECT_BOOTSTRAP:START -->').Count) 1 'Codex marker count is wrong'
         Assert-True ($claudeRules -like '*/engineering-project-bootstrap*') 'Claude invocation is missing'
         Assert-True ($codexRules -like '*$engineering-project-bootstrap*') 'Codex invocation is missing'
+        foreach ($rules in @($claudeRules, $codexRules)) {
+            Assert-True ($rules -like '*Treat the encoded preflight as opaque*Never retype or reconstruct it*') 'global rules do not prevent preflight transcription'
+            Assert-True ($rules.Contains('extract its Base64 token without evaluation')) 'global rules do not prohibit evaluating the marked command'
+            Assert-True ($rules.Contains('invoke `pwsh` with separate `-NoProfile` and `-EncodedCommand` arguments')) 'global rules do not require safe exact-token execution'
+        }
+        $skillText = Get-Content -LiteralPath (Join-Path $canonicalSkill 'SKILL.md') -Raw
+        Assert-True ($skillText -like '*Treat the encoded preflight as opaque*Never retype or reconstruct it*') 'canonical skill does not prevent preflight transcription'
+        Assert-True ($skillText.Contains('extract its Base64 token without evaluation')) 'canonical skill does not prohibit evaluating the marked command'
+        Assert-True ($skillText.Contains('invoke `pwsh` with separate `-NoProfile` and `-EncodedCommand` arguments')) 'canonical skill does not require safe exact-token execution'
         foreach ($value in @($result.Json.launcherSha256, $result.Json.manifestSha256)) {
             Assert-True ($value -match '^[0-9a-f]{64}$') 'installer did not return a digest'
             Assert-True ($claudeRules -like "*$value*") 'Claude rules do not pin the expected digest'
