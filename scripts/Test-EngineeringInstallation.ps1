@@ -23,7 +23,7 @@ function Stop-Verification {
 
 function Get-PinnedDigest {
     param([string]$Text, [string]$ParameterName)
-    $matches = [regex]::Matches($Text, [regex]::Escape($ParameterName) + '\s+["'']([0-9a-fA-F]{64})["'']')
+    $matches = [regex]::Matches($Text, '["'']?' + [regex]::Escape($ParameterName) + '["'']?\s*(?:,\s*)?["'']([0-9a-fA-F]{64})["'']')
     $values = @($matches | ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Select-Object -Unique)
     if ($values.Count -ne 1) { throw 'GLOBAL_DIGEST_INVALID' }
     return $values[0]
@@ -50,7 +50,8 @@ function Test-HookDocument {
         if ($commands.Count -ne 1) { throw 'SESSION_HOOK_DUPLICATE' }
         $command = [string]$commands[0].command
         $decoded = Get-EncodedPreflightScript $command
-        if ($decoded -notlike '*-Mode SessionFacts*' -or $decoded -like '*AuthorizeNew*' -or $decoded -like '*AuthorizeExisting*' -or
+        if (-not $decoded.Contains("'-Mode', 'SessionFacts'") -or $decoded -like '*ENGINEERING_BOOTSTRAP_MODE*' -or
+            $decoded -like '*AuthorizeNew*' -or $decoded -like '*AuthorizeExisting*' -or
             $decoded -notlike '*Get-FileHash*LAUNCHER_HASH_MISMATCH*' -or $decoded -notlike '*MANIFEST_HASH_MISMATCH*') {
             throw 'SESSION_HOOK_UNSAFE'
         }
@@ -82,6 +83,7 @@ try {
     $manifestSha = Get-InstallationSha256 $manifestPath
     try { $runtimeManifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -ErrorAction Stop }
     catch { Stop-Verification -RuleId 'RUNTIME_MANIFEST_INVALID' }
+    if ([string]$runtimeManifest.automationRef -notmatch '^[0-9a-f]{40}$') { Stop-Verification -RuleId 'AUTOMATION_REF_INVALID' }
     $expectedSkillRows = @(
         foreach ($row in @($runtimeManifest.skillFiles)) {
             if ([string]$row.path -notmatch '^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$' -or [string]$row.sha256 -notmatch '^[0-9a-f]{64}$') {
@@ -109,7 +111,10 @@ try {
         if ($encodedMatches.Count -ne 1) { Stop-Verification -RuleId 'GLOBAL_PREFLIGHT_INVALID' }
         try { $preflight = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encodedMatches[0].Groups[1].Value)) }
         catch { Stop-Verification -RuleId 'GLOBAL_PREFLIGHT_INVALID' }
-        if ($preflight -notlike '*-Mode Detect*' -or $preflight -notlike '*Get-FileHash*LAUNCHER_HASH_MISMATCH*' -or
+        if ($preflight -notlike '*ENGINEERING_PROJECT_BOOTSTRAP_DISPATCHER_V1*' -or
+            $preflight -notlike '*ENGINEERING_BOOTSTRAP_MODE*Detect*Preview*Apply*' -or
+            $preflight -notlike '*ENGINEERING_BOOTSTRAP_AUTHORITY*new*existing*' -or
+            $preflight -notlike '*Get-FileHash*LAUNCHER_HASH_MISMATCH*' -or
             $preflight -notlike '*MANIFEST_HASH_MISMATCH*' -or
             (Get-PinnedDigest $preflight '-ExpectedLauncherSha') -ne $launcherSha -or
             (Get-PinnedDigest $preflight '-ExpectedManifestSha') -ne $manifestSha) {

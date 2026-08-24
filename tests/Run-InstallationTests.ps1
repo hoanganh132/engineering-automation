@@ -90,7 +90,7 @@ function Get-DecodedHookScript {
 }
 
 function Invoke-InstalledHook {
-    param([string]$Command, [string]$UserRoot, [string]$LocalRoot)
+    param([string]$Command, [string]$UserRoot, [string]$LocalRoot, [hashtable]$RequestEnvironment = @{})
     $script = Get-DecodedHookScript $Command
     if ([string]::IsNullOrWhiteSpace($script)) {
         return [pscustomobject]@{ ExitCode = 126; Json = $null; Raw = 'EXTERNAL_PREFLIGHT_MISSING' }
@@ -98,15 +98,23 @@ function Invoke-InstalledHook {
     $encoded = ($Command -split ' ')[-1]
     $priorUser = $env:USERPROFILE
     $priorLocal = $env:LOCALAPPDATA
+    $priorRequest = @{}
     try {
         $env:USERPROFILE = $UserRoot
         $env:LOCALAPPDATA = $LocalRoot
+        foreach ($name in $RequestEnvironment.Keys) {
+            $priorRequest[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            [Environment]::SetEnvironmentVariable($name, [string]$RequestEnvironment[$name], 'Process')
+        }
         $lines = @(& pwsh -NoProfile -EncodedCommand $encoded 2>&1)
         $exit = $LASTEXITCODE
     }
     finally {
         $env:USERPROFILE = $priorUser
         $env:LOCALAPPDATA = $priorLocal
+        foreach ($name in $RequestEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $priorRequest[$name], 'Process')
+        }
     }
     $raw = ($lines -join "`n").Trim()
     $json = $null
@@ -171,8 +179,8 @@ function New-InstallationFixture {
 }
 
 function Get-InstallArguments {
-    param($Fixture, [switch]$Apply)
-    $arguments = @('-SourceRoot', $repoRoot, '-UserProfileRoot', $Fixture.UserRoot, '-LocalAppDataRoot', $Fixture.LocalRoot, '-SharedBrainRoot', $Fixture.BrainRoot, '-Json')
+    param($Fixture, [switch]$Apply, [string]$AutomationRef = '2222222222222222222222222222222222222222')
+    $arguments = @('-SourceRoot', $repoRoot, '-UserProfileRoot', $Fixture.UserRoot, '-LocalAppDataRoot', $Fixture.LocalRoot, '-SharedBrainRoot', $Fixture.BrainRoot, '-AutomationRef', $AutomationRef, '-Json')
     if ($Apply) { $arguments += '-Apply' }
     return $arguments
 }
@@ -219,12 +227,13 @@ try {
         Assert-True ($claudeRules -like '*/engineering-project-bootstrap*') 'Claude invocation is missing'
         Assert-True ($codexRules -like '*$engineering-project-bootstrap*') 'Codex invocation is missing'
         foreach ($rules in @($claudeRules, $codexRules)) {
-            Assert-True ($rules -like '*Treat the encoded preflight as opaque*Never retype or reconstruct it*') 'global rules do not prevent preflight transcription'
+            Assert-True ($rules -like '*Treat the encoded dispatcher as opaque*Never retype*reconstruct*decode*') 'global rules do not prevent dispatcher transcription'
             Assert-True ($rules.Contains('extract its Base64 token without evaluation')) 'global rules do not prohibit evaluating the marked command'
             Assert-True ($rules.Contains('invoke `pwsh` with separate `-NoProfile` and `-EncodedCommand` arguments')) 'global rules do not require safe exact-token execution'
+            Assert-True ($rules.Contains('ENGINEERING_BOOTSTRAP_MODE') -and $rules.Contains('ENGINEERING_BOOTSTRAP_AUTHORITY')) 'global rules omit the allowlisted dispatcher request contract'
         }
         $skillText = Get-Content -LiteralPath (Join-Path $canonicalSkill 'SKILL.md') -Raw
-        Assert-True ($skillText -like '*Treat the encoded preflight as opaque*Never retype or reconstruct it*') 'canonical skill does not prevent preflight transcription'
+        Assert-True ($skillText -like '*Treat the encoded dispatcher as opaque*Never retype*reconstruct*decode*') 'canonical skill does not prevent dispatcher transcription'
         Assert-True ($skillText.Contains('extract its Base64 token without evaluation')) 'canonical skill does not prohibit evaluating the marked command'
         Assert-True ($skillText.Contains('invoke `pwsh` with separate `-NoProfile` and `-EncodedCommand` arguments')) 'canonical skill does not require safe exact-token execution'
         foreach ($value in @($result.Json.launcherSha256, $result.Json.manifestSha256)) {
@@ -255,7 +264,7 @@ try {
             $commands = @($entries[0].hooks.command | Where-Object { (Get-DecodedHookScript $_) -like '*ENGINEERING_PROJECT_BOOTSTRAP_HOOK_V1*' })
             Assert-Equal $commands.Count 1 "Claude engineering hook count is wrong for $event"
             $decoded = Get-DecodedHookScript $commands[0]
-            Assert-True ($decoded -like '*Mode SessionFacts*') 'hook is not read-only SessionFacts mode'
+            Assert-True ($decoded.Contains("'-Mode', 'SessionFacts'") -and $decoded -notlike '*ENGINEERING_BOOTSTRAP_MODE*') 'hook is not fixed read-only SessionFacts mode'
             Assert-True ($decoded -like '*Get-FileHash*LAUNCHER_HASH_MISMATCH*') 'hook lacks external launcher preflight'
             Assert-True ($decoded -like '*MANIFEST_HASH_MISMATCH*') 'hook lacks external manifest preflight'
             Assert-True ($decoded -notlike '*AuthorizeNew*' -and $decoded -notlike '*AuthorizeExisting*') 'hook grants mutation authority'
@@ -427,12 +436,12 @@ try {
     Invoke-Test 'installer surfaces automatic rollback failure' {
         $fixture = New-InstallationFixture
         $source = New-TestDirectory -Prefix 'engineering-install-source'
-        foreach ($name in @('bootstrap', 'scripts', 'skills')) {
+        foreach ($name in @('bootstrap', 'scripts', 'skills', 'templates')) {
             Copy-Item -LiteralPath (Join-Path $repoRoot $name) -Destination (Join-Path $source $name) -Recurse
         }
         Write-Utf8 (Join-Path $source 'scripts/Test-EngineeringInstallation.ps1') "exit 2`n"
         Write-Utf8 (Join-Path $source 'scripts/Restore-EngineeringAutomation.ps1') "exit 2`n"
-        $arguments = @('-SourceRoot', $source, '-UserProfileRoot', $fixture.UserRoot, '-LocalAppDataRoot', $fixture.LocalRoot, '-SharedBrainRoot', $fixture.BrainRoot, '-Apply', '-Json')
+        $arguments = @('-SourceRoot', $source, '-UserProfileRoot', $fixture.UserRoot, '-LocalAppDataRoot', $fixture.LocalRoot, '-SharedBrainRoot', $fixture.BrainRoot, '-AutomationRef', '2222222222222222222222222222222222222222', '-Apply', '-Json')
         $result = Invoke-JsonScript (Join-Path $source 'scripts/Install-EngineeringAutomation.ps1') $arguments
         Assert-Equal $result.ExitCode 2 $result.Raw
         Assert-Equal $result.Json.ruleId 'INSTALL_ROLLBACK_FAILED' 'automatic rollback failure was hidden'
@@ -477,6 +486,50 @@ try {
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.ClaudeRoot 'skills/engineering-project-bootstrap'))) 'Claude skill remained after rollback'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.UserRoot '.agents/skills/engineering-project-bootstrap'))) 'Codex skill remained after rollback'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.LocalRoot 'Engineering-Automation'))) 'runtime remained after rollback'
+    }
+
+    Invoke-Test 'opaque preflight dispatches Preview and Apply with the installed automation ref' {
+        $fixture = New-InstallationFixture
+        $automationRef = '1111111111111111111111111111111111111111'
+        $install = Invoke-JsonScript $installScript (Get-InstallArguments $fixture -Apply -AutomationRef $automationRef)
+        Assert-Equal $install.ExitCode 0 $install.Raw
+
+        $rules = Get-Content -LiteralPath (Join-Path $fixture.CodexRoot 'AGENTS.md') -Raw
+        $block = [regex]::Match($rules, '(?s)<!-- ENGINEERING_PROJECT_BOOTSTRAP:START -->.*?<!-- ENGINEERING_PROJECT_BOOTSTRAP:END -->').Value
+        $commands = [regex]::Matches($block, 'pwsh -NoProfile -EncodedCommand [A-Za-z0-9+/]+={0,2}')
+        Assert-Equal $commands.Count 1 'global block must expose exactly one opaque dispatcher'
+        $command = $commands[0].Value
+
+        $target = New-TestDirectory -Prefix 'engineering-preflight-target'
+        & git -C $target init -b main | Out-Null
+        Write-Utf8 (Join-Path $target '.engineering/ci/verify.ps1') "Write-Output 'VERIFY_OK'`n"
+        Write-Utf8 (Join-Path $target '.engineering/ci/package.ps1') "Write-Output 'PACKAGE_OK'`n"
+        $request = @{
+            ENGINEERING_BOOTSTRAP_TARGET = $target
+            ENGINEERING_BOOTSTRAP_PROFILE = 'powershell'
+            ENGINEERING_BOOTSTRAP_VERIFICATION_ADAPTER = '.engineering/ci/verify.ps1'
+            ENGINEERING_BOOTSTRAP_PACKAGING_ADAPTER = '.engineering/ci/package.ps1'
+            ENGINEERING_BOOTSTRAP_AUTHORITY = 'none'
+        }
+
+        $request.ENGINEERING_BOOTSTRAP_MODE = 'Apply'
+        $denied = Invoke-InstalledHook -Command $command -UserRoot $fixture.UserRoot -LocalRoot $fixture.LocalRoot -RequestEnvironment $request
+        Assert-Equal $denied.ExitCode 2 $denied.Raw
+        Assert-Equal $denied.Json.ruleId 'REQUEST_AUTHORITY_REQUIRED' 'dispatcher allowed Apply without matching authority'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $target '.engineering/pipeline.json'))) 'denied Apply mutated the target'
+
+        $request.ENGINEERING_BOOTSTRAP_MODE = 'Preview'
+        $preview = Invoke-InstalledHook -Command $command -UserRoot $fixture.UserRoot -LocalRoot $fixture.LocalRoot -RequestEnvironment $request
+        Assert-Equal $preview.ExitCode 0 $preview.Raw
+        Assert-Equal $preview.Json.state 'PREVIEW_NEW' 'opaque dispatcher did not reach Preview'
+
+        $request.ENGINEERING_BOOTSTRAP_MODE = 'Apply'
+        $request.ENGINEERING_BOOTSTRAP_AUTHORITY = 'new'
+        $apply = Invoke-InstalledHook -Command $command -UserRoot $fixture.UserRoot -LocalRoot $fixture.LocalRoot -RequestEnvironment $request
+        Assert-Equal $apply.ExitCode 0 $apply.Raw
+        Assert-Equal $apply.Json.state 'APPLIED' 'opaque dispatcher did not reach authorized Apply'
+        $marker = Get-Content -LiteralPath (Join-Path $target '.engineering/pipeline.json') -Raw | ConvertFrom-Json
+        Assert-Equal $marker.automationRef $automationRef 'installed runtime did not supply the configured automation ref'
     }
 }
 finally {

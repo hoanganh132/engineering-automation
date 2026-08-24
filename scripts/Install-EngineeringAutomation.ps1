@@ -4,6 +4,7 @@ param(
     [string]$UserProfileRoot = $env:USERPROFILE,
     [string]$LocalAppDataRoot = $env:LOCALAPPDATA,
     [string]$SharedBrainRoot,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$AutomationRef,
     [switch]$Apply,
     [switch]$Json
 )
@@ -26,13 +27,73 @@ function Stop-Install {
 
 function Get-TrustedBootstrapCommand {
     param(
-        [Parameter(Mandatory)][ValidateSet('Detect', 'SessionFacts')][string]$Mode,
+        [Parameter(Mandatory)][ValidateSet('Dispatcher', 'SessionFacts')][string]$Mode,
         [Parameter(Mandatory)][string]$LauncherSha,
         [Parameter(Mandatory)][string]$ManifestSha
     )
+    $requestBlock = if ($Mode -eq 'SessionFacts') {
+@'
+    $launchArguments = @(
+        '-NoProfile', '-File', $launcher,
+        '-Mode', 'SessionFacts', '-TargetPath', '.',
+        '-UserProfileRoot', $env:USERPROFILE,
+        '-ExpectedLauncherSha', '__LAUNCHER_SHA__',
+        '-ManifestPath', $manifest,
+        '-ExpectedManifestSha', '__MANIFEST_SHA__',
+        '-Json'
+    )
+'@
+    }
+    else {
+@'
+    $mode = [string]$env:ENGINEERING_BOOTSTRAP_MODE
+    if ([string]::IsNullOrWhiteSpace($mode)) { $mode = 'Detect' }
+    if ($mode -notin @('Detect', 'Preview', 'Apply')) { Stop-EngineeringPreflight 'REQUEST_MODE_INVALID' }
+    $target = [string]$env:ENGINEERING_BOOTSTRAP_TARGET
+    if ([string]::IsNullOrWhiteSpace($target)) { $target = '.' }
+    $profile = [string]$env:ENGINEERING_BOOTSTRAP_PROFILE
+    if ([string]::IsNullOrWhiteSpace($profile)) { $profile = 'powershell' }
+    $profile = $profile.ToLowerInvariant()
+    if ($profile -notin @('powershell', 'node', 'python')) { Stop-EngineeringPreflight 'REQUEST_PROFILE_INVALID' }
+    $verification = [string]$env:ENGINEERING_BOOTSTRAP_VERIFICATION_ADAPTER
+    if ([string]::IsNullOrWhiteSpace($verification)) { $verification = '.engineering/ci/verify.ps1' }
+    $packaging = [string]$env:ENGINEERING_BOOTSTRAP_PACKAGING_ADAPTER
+    if ([string]::IsNullOrWhiteSpace($packaging)) { $packaging = '.engineering/ci/package.ps1' }
+    foreach ($adapter in @($verification, $packaging)) {
+        $segments = @($adapter -split '/')
+        if ([IO.Path]::IsPathRooted($adapter) -or $adapter.Contains('\') -or
+            $adapter -notmatch '^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.ps1$' -or
+            @($segments | Where-Object { $_ -in @('', '.', '..') }).Count -gt 0) {
+            Stop-EngineeringPreflight 'REQUEST_ADAPTER_INVALID'
+        }
+    }
+    if ($verification -ceq $packaging) { Stop-EngineeringPreflight 'REQUEST_ADAPTERS_MUST_DIFFER' }
+    $authority = [string]$env:ENGINEERING_BOOTSTRAP_AUTHORITY
+    if ([string]::IsNullOrWhiteSpace($authority)) { $authority = 'none' }
+    $authority = $authority.ToLowerInvariant()
+    if ($mode -eq 'Apply') {
+        if ($authority -notin @('new', 'existing')) { Stop-EngineeringPreflight 'REQUEST_AUTHORITY_REQUIRED' }
+    }
+    elseif ($authority -ne 'none') { Stop-EngineeringPreflight 'REQUEST_AUTHORITY_NOT_ALLOWED' }
+    $launchArguments = @(
+        '-NoProfile', '-File', $launcher,
+        '-Mode', $mode, '-TargetPath', $target,
+        '-Profile', $profile,
+        '-VerificationAdapter', $verification,
+        '-PackagingAdapter', $packaging,
+        '-UserProfileRoot', $env:USERPROFILE,
+        '-ExpectedLauncherSha', '__LAUNCHER_SHA__',
+        '-ManifestPath', $manifest,
+        '-ExpectedManifestSha', '__MANIFEST_SHA__',
+        '-Json'
+    )
+    if ($authority -eq 'new') { $launchArguments += '-AuthorizeNew' }
+    elseif ($authority -eq 'existing') { $launchArguments += '-AuthorizeExisting' }
+'@
+    }
     $preflight = @'
 $ErrorActionPreference = 'Stop'
-$owner = 'ENGINEERING_PROJECT_BOOTSTRAP_HOOK_V1'
+$owner = '__OWNER__'
 function Stop-EngineeringPreflight {
     param([string]$RuleId)
     Write-Output ([ordered]@{ schemaVersion = 1; state = 'REJECTED'; ruleId = $RuleId } | ConvertTo-Json -Compress)
@@ -63,14 +124,16 @@ try {
     if ((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant() -ne '__MANIFEST_SHA__') {
         Stop-EngineeringPreflight 'MANIFEST_HASH_MISMATCH'
     }
-    & pwsh -NoProfile -File $launcher -Mode __MODE__ -TargetPath '.' -UserProfileRoot $env:USERPROFILE -ExpectedLauncherSha '__LAUNCHER_SHA__' -ManifestPath $manifest -ExpectedManifestSha '__MANIFEST_SHA__' -Json
+__REQUEST_BLOCK__
+    & pwsh @launchArguments
     exit $LASTEXITCODE
 }
 catch {
     Stop-EngineeringPreflight 'PREFLIGHT_FAILED'
 }
 '@
-    $preflight = $preflight.Replace('__MODE__', $Mode).Replace('__LAUNCHER_SHA__', $LauncherSha).Replace('__MANIFEST_SHA__', $ManifestSha)
+    $owner = if ($Mode -eq 'SessionFacts') { 'ENGINEERING_PROJECT_BOOTSTRAP_HOOK_V1' } else { 'ENGINEERING_PROJECT_BOOTSTRAP_DISPATCHER_V1' }
+    $preflight = $preflight.Replace('__OWNER__', $owner).Replace('__REQUEST_BLOCK__', $requestBlock).Replace('__LAUNCHER_SHA__', $LauncherSha).Replace('__MANIFEST_SHA__', $ManifestSha)
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($preflight))
     return "pwsh -NoProfile -EncodedCommand $encoded"
 }
@@ -97,10 +160,11 @@ function Get-GlobalRuleBlock {
 
 - When the current task creates or initializes a Git repository, invoke `__INVOCATION__` after design approval and before the first repository mutation. Ambiguous project-start intent invokes read-only `Detect`.
 - Do not invoke enrollment for brainstorming, read-only audits, ordinary feature work, clone/worktree setup, release, or deployment. Existing repositories remain Detect/preview-only unless the current request explicitly authorizes enrollment.
-- Trusted external preflight (environment-relative; it verifies both files before the launcher can execute):
+- Trusted external dispatcher (environment-relative; it verifies both files before the launcher can execute):
   `__PREFLIGHT_COMMAND__`
-- Treat the encoded preflight as opaque. Never retype or reconstruct it. Re-read this marked block from the active global instructions, require exactly one encoded command, extract its Base64 token without evaluation, and invoke `pwsh` with separate `-NoProfile` and `-EncodedCommand` arguments.
-- Expected pins: `-ExpectedLauncherSha '__LAUNCHER_SHA__'`; `-ExpectedManifestSha '__MANIFEST_SHA__'`. Apply the same external checks immediately before every Preview or Apply invocation; never execute the launcher directly.
+- Treat the encoded dispatcher as opaque. Never retype, reconstruct, decode, or invoke the launcher directly. Re-read this marked block from the active global instructions, require exactly one encoded command, extract its Base64 token without evaluation, and invoke `pwsh` with separate `-NoProfile` and `-EncodedCommand` arguments.
+- Set only process-scoped `ENGINEERING_BOOTSTRAP_MODE` (`Detect|Preview|Apply`), `ENGINEERING_BOOTSTRAP_TARGET`, `ENGINEERING_BOOTSTRAP_PROFILE` (`powershell|node|python`), `ENGINEERING_BOOTSTRAP_VERIFICATION_ADAPTER`, `ENGINEERING_BOOTSTRAP_PACKAGING_ADAPTER`, and `ENGINEERING_BOOTSTRAP_AUTHORITY` (`none|new|existing`) for one invocation, then restore or clear them. `Apply` requires exactly one matching authority; Detect/Preview require `none`.
+- Expected pins: `-ExpectedLauncherSha '__LAUNCHER_SHA__'`; `-ExpectedManifestSha '__MANIFEST_SHA__'`. The dispatcher performs the same external checks immediately before Detect, Preview, or Apply.
 - If native discovery fails, report `SKILL_NOT_AVAILABLE` and display the trusted preflight command; do not execute fallback code silently. Detection and SessionFacts never grant mutation authority. Remote creation, push, release, secrets, live installation, and deployment require separate exact authorization.
 __BRAIN_TRUST__
 <!-- ENGINEERING_PROJECT_BOOTSTRAP:END -->
@@ -115,13 +179,16 @@ __BRAIN_TRUST__
 }
 
 function Get-DesiredRuntime {
-    param([string]$Root)
+    param([string]$Root, [string]$AutomationRef)
     $sourceRows = @(
         [pscustomobject]@{ Source = Join-Path $Root 'bootstrap/EngineeringBootstrap.Runtime.ps1'; Name = 'EngineeringBootstrap.Runtime.ps1' },
         [pscustomobject]@{ Source = Join-Path $Root 'scripts/EngineeringAutomation.Common.ps1'; Name = 'EngineeringAutomation.Common.ps1' },
         [pscustomobject]@{ Source = Join-Path $Root 'scripts/Get-EngineeringBootstrapState.ps1'; Name = 'Get-EngineeringBootstrapState.ps1' },
         [pscustomobject]@{ Source = Join-Path $Root 'scripts/Enable-EngineeringPipeline.ps1'; Name = 'Enable-EngineeringPipeline.ps1' },
-        [pscustomobject]@{ Source = Join-Path $Root 'scripts/Test-EngineeringEnrollment.ps1'; Name = 'Test-EngineeringEnrollment.ps1' }
+        [pscustomobject]@{ Source = Join-Path $Root 'scripts/Test-EngineeringEnrollment.ps1'; Name = 'Test-EngineeringEnrollment.ps1' },
+        [pscustomobject]@{ Source = Join-Path $Root 'templates/project/.github/dependabot.yml'; Name = 'templates/project/.github/dependabot.yml' },
+        [pscustomobject]@{ Source = Join-Path $Root 'templates/project/.github/workflows/ci.yml'; Name = 'templates/project/.github/workflows/ci.yml' },
+        [pscustomobject]@{ Source = Join-Path $Root 'templates/project/.github/workflows/release.yml'; Name = 'templates/project/.github/workflows/release.yml' }
     )
     foreach ($row in $sourceRows) {
         if (-not (Test-Path -LiteralPath $row.Source -PathType Leaf)) { throw 'RUNTIME_SOURCE_MISSING' }
@@ -147,6 +214,7 @@ function Get-DesiredRuntime {
     $manifest = [ordered]@{
         schemaVersion = 1
         runtimeVersion = $version
+        automationRef = $AutomationRef
         entrypoint = "versions/$version/EngineeringBootstrap.Runtime.ps1"
         files = $manifestFiles
         skillFiles = $skillFiles
@@ -238,7 +306,7 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $canonicalSkill 'SKILL.md') -PathType Leaf) -or -not (Test-Path -LiteralPath $launcherSource -PathType Leaf)) {
         Stop-Install -RuleId 'INSTALL_SOURCE_INCOMPLETE'
     }
-    $desiredRuntime = Get-DesiredRuntime -Root $sourceFull
+    $desiredRuntime = Get-DesiredRuntime -Root $sourceFull -AutomationRef $AutomationRef
     $launcherSha = Get-InstallationSha256 $launcherSource
     $brainWriterPath = $null
     $brainWriterSha = $null
@@ -271,7 +339,7 @@ try {
 
     $claudeExisting = if (Test-Path -LiteralPath $claudeRulesPath -PathType Leaf) { Get-Content -LiteralPath $claudeRulesPath -Raw } else { '' }
     $codexExisting = if (Test-Path -LiteralPath $codexRulesPath -PathType Leaf) { Get-Content -LiteralPath $codexRulesPath -Raw } else { '' }
-    $detectCommand = Get-TrustedBootstrapCommand -Mode Detect -LauncherSha $launcherSha -ManifestSha $desiredRuntime.ManifestSha256
+    $detectCommand = Get-TrustedBootstrapCommand -Mode Dispatcher -LauncherSha $launcherSha -ManifestSha $desiredRuntime.ManifestSha256
     $claudeBlock = Get-GlobalRuleBlock -Invocation '/engineering-project-bootstrap' -LauncherSha $launcherSha -ManifestSha $desiredRuntime.ManifestSha256 -PreflightCommand $detectCommand -BrainWriterPath $brainWriterPath -BrainWriterSha $brainWriterSha
     $codexBlock = Get-GlobalRuleBlock -Invocation '$engineering-project-bootstrap' -LauncherSha $launcherSha -ManifestSha $desiredRuntime.ManifestSha256 -PreflightCommand $detectCommand -BrainWriterPath $brainWriterPath -BrainWriterSha $brainWriterSha
     $desiredClaudeRules = ConvertTo-Utf8Bytes (Get-MarkedInstallationText -Existing $claudeExisting -Block $claudeBlock)
@@ -302,6 +370,7 @@ try {
         launcherSha256 = $launcherSha
         manifestSha256 = $desiredRuntime.ManifestSha256
         brainWriterSha256 = $brainWriterSha
+        automationRef = $AutomationRef
         changes = $changes
     }
     if ($changes.Count -eq 0 -or -not $Apply) {
@@ -359,7 +428,9 @@ try {
         [IO.File]::WriteAllBytes((Join-Path $stageRuntime 'Invoke-EngineeringBootstrap.ps1'), [IO.File]::ReadAllBytes($launcherSource))
         [IO.File]::WriteAllBytes((Join-Path $stageRuntime 'runtime-manifest.json'), $desiredRuntime.ManifestBytes)
         foreach ($row in $desiredRuntime.Sources) {
-            [IO.File]::WriteAllBytes((Join-Path $stageRuntime "versions/$($desiredRuntime.Version)/$($row.Name)"), [IO.File]::ReadAllBytes($row.Source))
+            $runtimeFile = Join-Path $stageRuntime "versions/$($desiredRuntime.Version)/$($row.Name)"
+            New-Item -ItemType Directory -Path (Split-Path -Parent $runtimeFile) -Force | Out-Null
+            [IO.File]::WriteAllBytes($runtimeFile, [IO.File]::ReadAllBytes($row.Source))
         }
         Copy-InstallationTree -Source $canonicalSkill -Destination $stageClaudeSkill
         Copy-InstallationTree -Source $canonicalSkill -Destination $stageCodexSkill
@@ -382,6 +453,7 @@ try {
 
         $verifyScript = Join-Path $sourceFull 'scripts/Test-EngineeringInstallation.ps1'
         $verifyOutput = @(& pwsh -NoProfile -File $verifyScript -UserProfileRoot $userFull -LocalAppDataRoot $localFull -Json 2>&1)
+        Write-Verbose ("Install read-back: {0}" -f (($verifyOutput | ForEach-Object { [string]$_ }) -join ' | '))
         if ($LASTEXITCODE -ne 0) { throw 'INSTALL_READBACK_FAILED' }
         $verifyJson = ($verifyOutput -join "`n") | ConvertFrom-Json -ErrorAction Stop
         if ($verifyJson.state -ne 'VALID') { throw 'INSTALL_READBACK_FAILED' }

@@ -5,6 +5,7 @@ param(
     [string]$Profile = 'powershell',
     [string]$VerificationAdapter = '.engineering/ci/verify.ps1',
     [string]$PackagingAdapter = '.engineering/ci/package.ps1',
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$AutomationRef,
     [switch]$AuthorizeNew,
     [switch]$AuthorizeExisting,
     [switch]$Json
@@ -70,6 +71,7 @@ $enableArguments = @(
     '-Profile', $Profile,
     '-VerificationAdapter', $VerificationAdapter,
     '-PackagingAdapter', $PackagingAdapter,
+    '-AutomationRef', $AutomationRef,
     '-Json'
 )
 if ($Mode -eq 'Apply') {

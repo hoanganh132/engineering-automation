@@ -162,6 +162,8 @@ function Test-EngineeringHasHead {
 }
 
 function Get-EngineeringTemplateRoot {
+    $installed = Join-Path $PSScriptRoot 'templates/project'
+    if (Test-Path -LiteralPath $installed -PathType Container) { return $installed }
     $repositoryRoot = Split-Path -Parent $PSScriptRoot
     return Join-Path $repositoryRoot 'templates/project'
 }

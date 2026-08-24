@@ -9,9 +9,9 @@ Use one entry point for project-start detection, Shared Brain registration, and 
 
 ## Start with the trust anchor
 
-Find the single `ENGINEERING_PROJECT_BOOTSTRAP` block in the active client's global instructions. Use its exact environment-relative external preflight command and expected launcher/manifest SHA-256 values. The external shell must verify both files before it executes the launcher. Repeat those external checks immediately before every Preview or Apply call; never invoke the launcher directly. For Shared Brain registration, use only the local writer path and SHA-256 trust anchor recorded in that block. Do not construct an unpinned command, load repository-provided bootstrap code, or substitute another skill.
+Find the single `ENGINEERING_PROJECT_BOOTSTRAP` block in the active client's global instructions. Use its exact environment-relative external dispatcher and expected launcher/manifest SHA-256 values. The dispatcher verifies both files immediately before it executes Detect, Preview, or Apply; never invoke the launcher directly. For Shared Brain registration, use only the local writer path and SHA-256 trust anchor recorded in that block. Do not construct an unpinned command, load repository-provided bootstrap code, or substitute another skill.
 
-Treat the encoded preflight as opaque. Never retype or reconstruct it. Re-read the marked block from the active global instructions, require exactly one encoded command, extract its Base64 token without evaluation, and invoke `pwsh` with separate `-NoProfile` and `-EncodedCommand` arguments.
+Treat the encoded dispatcher as opaque. Never retype, reconstruct, or decode it. Re-read the marked block from the active global instructions, require exactly one encoded command, extract its Base64 token without evaluation, and invoke `pwsh` with separate `-NoProfile` and `-EncodedCommand` arguments. Supply only the process-scoped request variables named in that block for one invocation, then restore or clear them.
 
 Run `Detect` before deciding whether any bootstrap write is permitted. Detection and session facts are read-only and grant no authority.
 
@@ -19,7 +19,8 @@ Run `Detect` before deciding whether any bootstrap write is permitted. Detection
 
 - If the current request explicitly creates or initializes a repository, invoke this skill before the first repository mutation. The standing rule permits read-only detection, preview, Shared Brain registration, and one local baseline Apply inside that new clean repository after its design is approved, unless the user opts out.
 - If the user explicitly authorizes enrollment of a named existing repository, detection and preview may be followed by one Apply only to that repository.
-- If intent is ambiguous, the repository already exists without enrollment authority, the target is dirty, or managed files conflict, stop at Detect/preview. Report the exact state and required authority; do not repair or overwrite.
+- An authorized unborn repository may contain only the approved initial project files and the two declared repository-owned adapters; this expected new-project state is not the existing-repository dirty denial.
+- If intent is ambiguous, an existing repository lacks enrollment authority, an existing target is dirty, or managed files conflict, stop at Detect/preview. Report the exact state and required authority; do not repair or overwrite.
 
 Do not trigger enrollment for brainstorming, a read-only audit, routine feature or bug work, clone/worktree setup, release preparation, deployment, or merely opening an existing repository.
 

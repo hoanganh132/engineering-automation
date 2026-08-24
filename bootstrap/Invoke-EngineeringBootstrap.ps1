@@ -94,6 +94,8 @@ try {
     if ($manifest.schemaVersion -ne 1 -or [string]::IsNullOrWhiteSpace([string]$manifest.entrypoint)) {
         Stop-Launcher -RuleId 'RUNTIME_MANIFEST_INVALID'
     }
+    $automationRef = [string]$manifest.automationRef
+    if ($automationRef -notmatch '^[0-9a-f]{40}$') { Stop-Launcher -RuleId 'AUTOMATION_REF_INVALID' }
     $rows = @($manifest.files)
     if ($rows.Count -lt 1 -or $rows.Count -gt 64) { Stop-Launcher -RuleId 'RUNTIME_MANIFEST_INVALID' }
     $runtimeRoot = Split-Path -Parent $manifestFull
@@ -140,7 +142,8 @@ try {
         '-TargetPath', $TargetPath,
         '-Profile', $Profile,
         '-VerificationAdapter', $VerificationAdapter,
-        '-PackagingAdapter', $PackagingAdapter
+        '-PackagingAdapter', $PackagingAdapter,
+        '-AutomationRef', $automationRef
     )
     if ($AuthorizeNew) { $runtimeArguments += '-AuthorizeNew' }
     if ($AuthorizeExisting) { $runtimeArguments += '-AuthorizeExisting' }

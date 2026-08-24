@@ -46,6 +46,7 @@ The installer previews by default, backs up exact machine integration targets be
 pwsh -NoProfile -File scripts/Install-EngineeringAutomation.ps1 `
   -SourceRoot . `
   -SharedBrainRoot <shared-brain-root> `
+  -AutomationRef <published-full-commit-sha> `
   -Json
 ```
 
