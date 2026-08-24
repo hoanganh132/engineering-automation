@@ -72,8 +72,7 @@ try {
     $claudeRulesPath = Join-Path $userRoot '.claude/CLAUDE.md'
     $codexRulesPath = Join-Path $userRoot '.codex/AGENTS.md'
     $claudeSettingsPath = Join-Path $userRoot '.claude/settings.json'
-    $codexHooksPath = Join-Path $userRoot '.codex/hooks.json'
-    foreach ($path in @($launcherPath, $manifestPath, (Join-Path $claudeSkill 'SKILL.md'), (Join-Path $codexSkill 'SKILL.md'), $claudeRulesPath, $codexRulesPath, $claudeSettingsPath, $codexHooksPath)) {
+    foreach ($path in @($launcherPath, $manifestPath, (Join-Path $claudeSkill 'SKILL.md'), (Join-Path $codexSkill 'SKILL.md'), $claudeRulesPath, $codexRulesPath, $claudeSettingsPath)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Stop-Verification -RuleId 'INSTALLATION_FILE_MISSING' }
     }
     if (Test-Path -LiteralPath $duplicateCodexSkill) { Stop-Verification -RuleId 'DUPLICATE_CODEX_SKILL_PRESENT' }
@@ -138,12 +137,10 @@ try {
     }
     try {
         $settings = Get-Content -LiteralPath $claudeSettingsPath -Raw | ConvertFrom-Json -ErrorAction Stop
-        $hooks = Get-Content -LiteralPath $codexHooksPath -Raw | ConvertFrom-Json -ErrorAction Stop
     }
     catch { Stop-Verification -RuleId 'GLOBAL_JSON_INVALID' }
     if ([string]$settings.skillOverrides.'engineering-project-bootstrap' -ne 'on') { Stop-Verification -RuleId 'CLAUDE_SKILL_DISABLED' }
     Test-HookDocument -Document $settings -LauncherSha $launcherSha -ManifestSha $manifestSha
-    Test-HookDocument -Document $hooks -LauncherSha $launcherSha -ManifestSha $manifestSha
 
     $output = @(& pwsh -NoProfile -File $launcherPath -Mode Verify -UserProfileRoot $userRoot -ExpectedLauncherSha $launcherSha -ManifestPath $manifestPath -ExpectedManifestSha $manifestSha -Json 2>&1)
     if ($LASTEXITCODE -ne 0) { Stop-Verification -RuleId 'RUNTIME_VERIFICATION_FAILED' }

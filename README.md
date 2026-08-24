@@ -10,6 +10,7 @@ Reusable, fail-closed GitHub Actions and local project bootstrap tooling for `ho
 - Release build and publication use separate jobs. Only the publisher receives `contents: write`, and it never checks out project source.
 - Local bootstrap defaults to Detect/preview. Apply requires explicit new- or existing-repository authority and never stages, commits, pushes, or deploys.
 - Claude and Codex receive byte-identical native skill packages backed by a digest-pinned local runtime.
+- Claude receives a read-only `SessionStart` advisory. Codex auto-invokes through global `AGENTS.md` plus its native skill; the installer never owns Codex hooks.
 
 ## Project contract
 

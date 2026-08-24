@@ -258,11 +258,10 @@ try {
     $claudeRulesPath = Join-Path $claudeRoot 'CLAUDE.md'
     $codexRulesPath = Join-Path $codexRoot 'AGENTS.md'
     $claudeSettingsPath = Join-Path $claudeRoot 'settings.json'
-    $codexHooksPath = Join-Path $codexRoot 'hooks.json'
     $claudeSkill = Join-Path $claudeRoot 'skills/engineering-project-bootstrap'
     $codexSkill = Join-Path $userFull '.agents/skills/engineering-project-bootstrap'
     $duplicateCodexSkill = Join-Path $codexRoot 'skills/engineering-project-bootstrap'
-    foreach ($path in @($runtimeRoot, $claudeRulesPath, $codexRulesPath, $claudeSettingsPath, $codexHooksPath, $claudeSkill, $codexSkill, $duplicateCodexSkill)) {
+    foreach ($path in @($runtimeRoot, $claudeRulesPath, $codexRulesPath, $claudeSettingsPath, $claudeSkill, $codexSkill, $duplicateCodexSkill)) {
         $allowed = if ($path.StartsWith($localFull, [StringComparison]::OrdinalIgnoreCase)) { $localFull } else { $userFull }
         [void](Assert-PathUnderRoot -Path $path -Root $allowed)
         Assert-NoReparseChain -Path $path -StopRoot $allowed
@@ -285,10 +284,6 @@ try {
     [void](Merge-EngineeringSessionHooks -Document $settings -Command $hookCommand)
     $desiredClaudeSettings = ConvertTo-Utf8Bytes (($settings | ConvertTo-Json -Depth 100) + "`n")
 
-    $hooks = Read-JsonDocument -Path $codexHooksPath -DefaultFactory { [pscustomobject][ordered]@{} }
-    [void](Merge-EngineeringSessionHooks -Document $hooks -Command $hookCommand)
-    $desiredCodexHooks = ConvertTo-Utf8Bytes (($hooks | ConvertTo-Json -Depth 100) + "`n")
-
     $componentCurrent = [ordered]@{
         runtime = Test-RuntimeCurrent -RuntimeRoot $runtimeRoot -LauncherSource $launcherSource -DesiredRuntime $desiredRuntime
         claudeSkill = Test-InstallationTreesEqual -Left $canonicalSkill -Right $claudeSkill
@@ -296,7 +291,6 @@ try {
         claudeRules = Test-BytesCurrent -Path $claudeRulesPath -Bytes $desiredClaudeRules
         codexRules = Test-BytesCurrent -Path $codexRulesPath -Bytes $desiredCodexRules
         claudeSettings = Test-BytesCurrent -Path $claudeSettingsPath -Bytes $desiredClaudeSettings
-        codexHooks = Test-BytesCurrent -Path $codexHooksPath -Bytes $desiredCodexHooks
     }
     $changes = @($componentCurrent.Keys | Where-Object { -not $componentCurrent[$_] })
     $baseResult = [ordered]@{
@@ -316,7 +310,7 @@ try {
         exit 0
     }
 
-    $targetPaths = @($runtimeRoot, $claudeSkill, $codexSkill, $claudeRulesPath, $codexRulesPath, $claudeSettingsPath, $codexHooksPath)
+    $targetPaths = @($runtimeRoot, $claudeSkill, $codexSkill, $claudeRulesPath, $codexRulesPath, $claudeSettingsPath)
     $cleanupDirectories = Get-MissingParentDirectories -Paths $targetPaths -Roots @($userFull, $localFull)
     $backupParent = Join-Path $localFull 'Engineering-Automation-Backups'
     [void](Assert-PathUnderRoot -Path $backupParent -Root $localFull)
@@ -334,7 +328,6 @@ try {
         Save-InstallSnapshot 'claude-rules' $claudeRulesPath $backupRoot
         Save-InstallSnapshot 'codex-rules' $codexRulesPath $backupRoot
         Save-InstallSnapshot 'claude-settings' $claudeSettingsPath $backupRoot
-        Save-InstallSnapshot 'codex-hooks' $codexHooksPath $backupRoot
     )
     $rollback = [ordered]@{
         schemaVersion = 1
@@ -385,7 +378,6 @@ try {
         Write-AtomicInstallationBytes -Path $claudeRulesPath -Bytes $desiredClaudeRules -AllowedRoot $userFull
         Write-AtomicInstallationBytes -Path $codexRulesPath -Bytes $desiredCodexRules -AllowedRoot $userFull
         Write-AtomicInstallationBytes -Path $claudeSettingsPath -Bytes $desiredClaudeSettings -AllowedRoot $userFull
-        Write-AtomicInstallationBytes -Path $codexHooksPath -Bytes $desiredCodexHooks -AllowedRoot $userFull
 
         $verifyScript = Join-Path $sourceFull 'scripts/Test-EngineeringInstallation.ps1'
         $verifyOutput = @(& pwsh -NoProfile -File $verifyScript -UserProfileRoot $userFull -LocalAppDataRoot $localFull -Json 2>&1)

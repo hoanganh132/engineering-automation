@@ -109,9 +109,12 @@ try {
         'claude-rules' = Join-Path $userRoot '.claude/CLAUDE.md'
         'codex-rules' = Join-Path $userRoot '.codex/AGENTS.md'
         'claude-settings' = Join-Path $userRoot '.claude/settings.json'
-        'codex-hooks' = Join-Path $userRoot '.codex/hooks.json'
     }
+    $legacyCodexHooks = Join-Path $userRoot '.codex/hooks.json'
     $rows = @($manifest.targets)
+    if ($rows.Count -eq ($expectedTargets.Count + 1) -and @($rows.id) -contains 'codex-hooks') {
+        $expectedTargets['codex-hooks'] = $legacyCodexHooks
+    }
     if ($rows.Count -ne $expectedTargets.Count) { Stop-Restore -RuleId 'ROLLBACK_TARGETS_INVALID' }
     $backupRoot = Split-Path -Parent $manifestFull
     $backupParent = Join-Path $localRoot 'Engineering-Automation-Backups'

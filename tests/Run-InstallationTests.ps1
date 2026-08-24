@@ -205,6 +205,10 @@ try {
         Assert-Equal $settings.unrelated.keep 17 'unrelated Claude setting changed'
         Assert-True (@($settings.hooks.SessionStart | Where-Object matcher -eq 'startup').hooks.command -contains 'existing-claude-hook') 'existing Claude hook was removed'
         Assert-True (@($settings.hooks.SessionStart | Where-Object matcher -eq 'startup').hooks.command -contains 'custom Engineering-Automation audit Invoke-EngineeringBootstrap.ps1') 'lookalike user hook was removed'
+        Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $fixture.CodexRoot 'hooks.json')))) ([Convert]::ToBase64String($fixture.CodexHooksBytes)) 'installer changed Codex hooks even though AGENTS and native skill provide automatic invocation'
+        Assert-True (@($result.Json.changes) -notcontains 'codexHooks') 'installer still manages Codex hooks'
+        $rollbackManifest = Get-Content -LiteralPath (Join-Path $fixture.LocalRoot $result.Json.rollbackManifestRelativePath) -Raw | ConvertFrom-Json
+        Assert-True (@($rollbackManifest.targets.id) -notcontains 'codex-hooks') 'new rollback manifest still owns Codex hooks'
 
         $claudeRules = Get-Content -LiteralPath (Join-Path $fixture.ClaudeRoot 'CLAUDE.md') -Raw
         $codexRules = Get-Content -LiteralPath (Join-Path $fixture.CodexRoot 'AGENTS.md') -Raw
@@ -229,27 +233,25 @@ try {
         Assert-Equal $verify.Json.state 'VALID' 'installed integration failed read-back verification'
     }
 
-    Invoke-Test 'SessionStart is merged for all events and remains advisory' {
+    Invoke-Test 'Claude SessionStart is merged for all events and remains advisory' {
         $fixture = New-InstallationFixture
         $install = Invoke-JsonScript $installScript (Get-InstallArguments $fixture -Apply)
         Assert-Equal $install.ExitCode 0 $install.Raw
         $launcherPath = Join-Path $fixture.LocalRoot $install.Json.launcherRelativePath
         $manifestPath = Join-Path $fixture.LocalRoot $install.Json.manifestRelativePath
         $settings = Get-Content -LiteralPath (Join-Path $fixture.ClaudeRoot 'settings.json') -Raw | ConvertFrom-Json
-        $hooks = Get-Content -LiteralPath (Join-Path $fixture.CodexRoot 'hooks.json') -Raw | ConvertFrom-Json
-        foreach ($document in @($settings, $hooks)) {
-            foreach ($event in @('startup', 'resume', 'clear', 'compact')) {
-                $entries = @($document.hooks.SessionStart | Where-Object matcher -eq $event)
-                Assert-Equal $entries.Count 1 "SessionStart entry count is wrong for $event"
-                $commands = @($entries[0].hooks.command | Where-Object { (Get-DecodedHookScript $_) -like '*ENGINEERING_PROJECT_BOOTSTRAP_HOOK_V1*' })
-                Assert-Equal $commands.Count 1 "engineering hook count is wrong for $event"
-                $decoded = Get-DecodedHookScript $commands[0]
-                Assert-True ($decoded -like '*Mode SessionFacts*') 'hook is not read-only SessionFacts mode'
-                Assert-True ($decoded -like '*Get-FileHash*LAUNCHER_HASH_MISMATCH*') 'hook lacks external launcher preflight'
-                Assert-True ($decoded -like '*MANIFEST_HASH_MISMATCH*') 'hook lacks external manifest preflight'
-                Assert-True ($decoded -notlike '*AuthorizeNew*' -and $decoded -notlike '*AuthorizeExisting*') 'hook grants mutation authority'
-            }
+        foreach ($event in @('startup', 'resume', 'clear', 'compact')) {
+            $entries = @($settings.hooks.SessionStart | Where-Object matcher -eq $event)
+            Assert-Equal $entries.Count 1 "Claude SessionStart entry count is wrong for $event"
+            $commands = @($entries[0].hooks.command | Where-Object { (Get-DecodedHookScript $_) -like '*ENGINEERING_PROJECT_BOOTSTRAP_HOOK_V1*' })
+            Assert-Equal $commands.Count 1 "Claude engineering hook count is wrong for $event"
+            $decoded = Get-DecodedHookScript $commands[0]
+            Assert-True ($decoded -like '*Mode SessionFacts*') 'hook is not read-only SessionFacts mode'
+            Assert-True ($decoded -like '*Get-FileHash*LAUNCHER_HASH_MISMATCH*') 'hook lacks external launcher preflight'
+            Assert-True ($decoded -like '*MANIFEST_HASH_MISMATCH*') 'hook lacks external manifest preflight'
+            Assert-True ($decoded -notlike '*AuthorizeNew*' -and $decoded -notlike '*AuthorizeExisting*') 'hook grants mutation authority'
         }
+        Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $fixture.CodexRoot 'hooks.json')))) ([Convert]::ToBase64String($fixture.CodexHooksBytes)) 'Codex hooks changed during advisory hook installation'
 
         $target = New-TestDirectory -Prefix 'engineering-session-target'
         & git -C $target init -b main | Out-Null
@@ -425,6 +427,30 @@ try {
         $result = Invoke-JsonScript (Join-Path $source 'scripts/Install-EngineeringAutomation.ps1') $arguments
         Assert-Equal $result.ExitCode 2 $result.Raw
         Assert-Equal $result.Json.ruleId 'INSTALL_ROLLBACK_FAILED' 'automatic rollback failure was hidden'
+    }
+
+    Invoke-Test 'restore accepts a trusted legacy manifest that owned Codex hooks' {
+        $fixture = New-InstallationFixture
+        $install = Invoke-JsonScript $installScript (Get-InstallArguments $fixture -Apply)
+        Assert-Equal $install.ExitCode 0 $install.Raw
+        $rollbackManifest = Join-Path $fixture.LocalRoot $install.Json.rollbackManifestRelativePath
+        $backupRoot = Split-Path -Parent $rollbackManifest
+        $legacySnapshot = Join-Path $backupRoot 'snapshots/codex-hooks.bin'
+        [IO.File]::WriteAllBytes($legacySnapshot, $fixture.CodexHooksBytes)
+        $manifest = Get-Content -LiteralPath $rollbackManifest -Raw | ConvertFrom-Json
+        $manifest.targets = @($manifest.targets) + [pscustomobject][ordered]@{
+            id = 'codex-hooks'
+            path = Join-Path $fixture.CodexRoot 'hooks.json'
+            priorState = 'file'
+            backup = 'snapshots/codex-hooks.bin'
+            backupDigest = (Get-FileHash -LiteralPath $legacySnapshot -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+        Write-Utf8 $rollbackManifest (($manifest | ConvertTo-Json -Depth 20) + "`n")
+        Write-Utf8 (Join-Path $fixture.CodexRoot 'hooks.json') "{}`n"
+        $manifestSha = (Get-FileHash -LiteralPath $rollbackManifest -Algorithm SHA256).Hash.ToLowerInvariant()
+        $restore = Invoke-JsonScript $restoreScript @('-ManifestPath', $rollbackManifest, '-ExpectedManifestSha', $manifestSha, '-Apply', '-Json')
+        Assert-Equal $restore.ExitCode 0 $restore.Raw
+        Assert-Equal ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $fixture.CodexRoot 'hooks.json')))) ([Convert]::ToBase64String($fixture.CodexHooksBytes)) 'legacy Codex hook snapshot was not restored'
     }
 
     Invoke-Test 'rollback restores exact prior global bytes and removes new integration' {
