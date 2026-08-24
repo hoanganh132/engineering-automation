@@ -123,6 +123,20 @@ function Invoke-AutomationScript {
     return [pscustomobject]@{ ExitCode = $exit; Json = $json; Raw = $raw }
 }
 
+function New-FaultInjectedEnableScript {
+    param([Parameter(Mandatory)][string]$Needle, [Parameter(Mandatory)][string]$Replacement)
+    $sourceRoot = Join-Path ([IO.Path]::GetTempPath()) ('engineering-automation-source-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $sourceRoot | Out-Null
+    $script:TempRoots.Add($sourceRoot)
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts') -Destination (Join-Path $sourceRoot 'scripts') -Recurse
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'templates') -Destination (Join-Path $sourceRoot 'templates') -Recurse
+    $path = Join-Path $sourceRoot 'scripts/Enable-EngineeringPipeline.ps1'
+    $text = [IO.File]::ReadAllText($path)
+    if ([regex]::Matches($text, [regex]::Escape($Needle)).Count -ne 1) { throw 'FAULT_INJECTION_ANCHOR_INVALID' }
+    [IO.File]::WriteAllText($path, $text.Replace($Needle, $Replacement), [Text.UTF8Encoding]::new($false))
+    return $path
+}
+
 try {
     Invoke-Test 'non-repository Detect returns NO_REPO without writes' {
         $path = Join-Path ([IO.Path]::GetTempPath()) ('engineering-no-repo-' + [guid]::NewGuid().ToString('N'))
@@ -194,8 +208,102 @@ try {
             Assert-Equal $result.ExitCode 0 $result.Raw
             Assert-Equal $result.Json.state 'REPAIR_PREVIEW' 'requested configuration mismatch was ignored'
             Assert-Equal $result.Json.reason 'REQUESTED_CONFIGURATION_MISMATCH' 'wrong mismatch reason'
+            Assert-True (@($result.Json.files) -contains '.engineering/pipeline.json') 'repair preview did not identify the marker update'
             Assert-Equal (Get-TreeFingerprint $repo) $before 'configuration mismatch mutated the repository'
         }
+    }
+
+    Invoke-Test 'authorized existing Apply upgrades the pinned automation ref' {
+        $repo = New-TestRepository -WithHead
+        Add-TestAdapters $repo
+        $first = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeExisting', '-Json')
+        Assert-Equal $first.ExitCode 0 $first.Raw
+        $nextRef = '2222222222222222222222222222222222222222'
+        $dependabotPath = Join-Path $repo '.github/dependabot.yml'
+        $dependabotText = [IO.File]::ReadAllText($dependabotPath).Replace("`r`n", "`n").Replace("`r", "`n")
+        [IO.File]::WriteAllText($dependabotPath, $dependabotText.Replace("`n", "`r`n"), [Text.UTF8Encoding]::new($false))
+        $dependabotMtime = (Get-Item -LiteralPath $dependabotPath).LastWriteTimeUtc.Ticks
+        $upgrade = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $nextRef, '-Apply', '-AuthorizeExisting', '-Json')
+        Assert-Equal $upgrade.ExitCode 0 $upgrade.Raw
+        Assert-Equal $upgrade.Json.state 'APPLIED' 'authorized existing upgrade did not apply'
+        Assert-Equal $upgrade.Json.reason 'EXISTING_BASELINE_UPDATED' 'existing upgrade reported the wrong reason'
+        Assert-Equal (@($upgrade.Json.files | Sort-Object) -join "`n") ((@('.engineering/pipeline.json', '.github/workflows/ci.yml', '.github/workflows/release.yml') | Sort-Object) -join "`n") 'existing upgrade did not report the exact changed paths'
+        Assert-Equal (Get-Item -LiteralPath $dependabotPath).LastWriteTimeUtc.Ticks $dependabotMtime 'existing upgrade rewrote an unchanged managed file'
+        $marker = Get-Content -LiteralPath (Join-Path $repo '.engineering/pipeline.json') -Raw | ConvertFrom-Json
+        Assert-Equal $marker.automationRef $nextRef 'existing upgrade did not persist the new immutable ref'
+        $validation = Invoke-AutomationScript $testScript @('-TargetPath', $repo, '-Json')
+        Assert-Equal $validation.ExitCode 0 $validation.Raw
+        Assert-Equal $validation.Json.state 'CURRENT' 'upgraded enrollment is not current'
+        $beforeRepeat = Get-EnrollmentSnapshot $repo
+        $repeat = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $nextRef, '-Apply', '-AuthorizeExisting', '-Json')
+        Assert-Equal $repeat.Json.state 'ENROLLMENT_CURRENT' 'repeated existing upgrade was not idempotent'
+        Assert-Equal (Get-EnrollmentSnapshot $repo) $beforeRepeat 'repeated existing upgrade changed hashes or mtimes'
+    }
+
+    Invoke-Test 'failed existing upgrade restores the prior managed baseline' {
+        $repo = New-TestRepository -WithHead
+        Add-TestAdapters $repo
+        $first = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeExisting', '-Json')
+        Assert-Equal $first.ExitCode 0 $first.Raw
+        $before = Get-TreeFingerprint $repo
+        $lockedPath = Join-Path $repo '.github/workflows/release.yml'
+        $lock = [IO.File]::Open($lockedPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            $upgrade = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', '2222222222222222222222222222222222222222', '-Apply', '-AuthorizeExisting', '-Json')
+        }
+        finally { $lock.Dispose() }
+        Assert-Equal $upgrade.ExitCode 4 $upgrade.Raw
+        Assert-Equal $upgrade.Json.reason 'MANAGED_UPDATE_FAILED_RECOVERED' 'failed update did not report successful rollback'
+        Assert-Equal (Get-TreeFingerprint $repo) $before 'failed update did not restore the prior bytes'
+        $validation = Invoke-AutomationScript $testScript @('-TargetPath', $repo, '-Json')
+        Assert-Equal $validation.Json.state 'CURRENT' 'failed update left enrollment stale'
+    }
+
+    Invoke-Test 'post-replace failure restores the file that was already moved' {
+        $repo = New-TestRepository -WithHead
+        Add-TestAdapters $repo
+        $first = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeExisting', '-Json')
+        Assert-Equal $first.ExitCode 0 $first.Raw
+        $before = Get-TreeFingerprint $repo
+        $needle = '[IO.File]::Move($pending, $target, $true)'
+        $replacement = @'
+[IO.File]::Move($pending, $target, $true)
+        if (-not (Get-Variable -Name EngineeringInjectedPostMove -Scope Script -ErrorAction SilentlyContinue)) {
+            $script:EngineeringInjectedPostMove = $true
+            throw 'INJECTED_POST_MOVE_FAILURE'
+        }
+'@
+        $faultedScript = New-FaultInjectedEnableScript -Needle $needle -Replacement $replacement.TrimEnd()
+        $upgrade = Invoke-AutomationScript $faultedScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', '2222222222222222222222222222222222222222', '-Apply', '-AuthorizeExisting', '-Json')
+        Assert-Equal $upgrade.ExitCode 4 $upgrade.Raw
+        Assert-Equal $upgrade.Json.reason 'MANAGED_UPDATE_FAILED_RECOVERED' 'post-replace fault reported the wrong recovery state'
+        Assert-Equal (Get-TreeFingerprint $repo) $before 'post-replace fault left the moved file mutated'
+    }
+
+    Invoke-Test 'concurrent change is preserved and reported after rolling back owned writes' {
+        $repo = New-TestRepository -WithHead
+        Add-TestAdapters $repo
+        $first = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeExisting', '-Json')
+        Assert-Equal $first.ExitCode 0 $first.Raw
+        $ciPath = Join-Path $repo '.github/workflows/ci.yml'
+        $markerPath = Join-Path $repo '.engineering/pipeline.json'
+        $ciBefore = (Get-FileHash -LiteralPath $ciPath -Algorithm SHA256).Hash
+        $markerBefore = (Get-FileHash -LiteralPath $markerPath -Algorithm SHA256).Hash
+        $needle = '$null = Write-EngineeringExistingFileAtomic -Repository $Repository -RelativePath $plan.RelativePath -Bytes $plan.DesiredBytes -ExpectedCurrentSha256 $plan.OriginalSha256 -ReplacementAttempted ([ref]$replacementAttempted)'
+        $replacement = @'
+if ($plan.RelativePath -eq '.github/workflows/release.yml' -and -not (Get-Variable -Name EngineeringInjectedConcurrentChange -Scope Script -ErrorAction SilentlyContinue)) {
+                $script:EngineeringInjectedConcurrentChange = $true
+                [IO.File]::AppendAllText((Join-Path $Repository $plan.RelativePath), "# concurrent change`n", [Text.UTF8Encoding]::new($false))
+            }
+            $null = Write-EngineeringExistingFileAtomic -Repository $Repository -RelativePath $plan.RelativePath -Bytes $plan.DesiredBytes -ExpectedCurrentSha256 $plan.OriginalSha256 -ReplacementAttempted ([ref]$replacementAttempted)
+'@
+        $faultedScript = New-FaultInjectedEnableScript -Needle $needle -Replacement $replacement.TrimEnd()
+        $upgrade = Invoke-AutomationScript $faultedScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', '2222222222222222222222222222222222222222', '-Apply', '-AuthorizeExisting', '-Json')
+        Assert-Equal $upgrade.ExitCode 4 $upgrade.Raw
+        Assert-Equal $upgrade.Json.reason 'MANAGED_CONCURRENT_CHANGE' 'concurrent update was reported as a recovered baseline'
+        Assert-Equal (Get-FileHash -LiteralPath $ciPath -Algorithm SHA256).Hash $ciBefore 'owned CI write was not rolled back after concurrency denial'
+        Assert-Equal (Get-FileHash -LiteralPath $markerPath -Algorithm SHA256).Hash $markerBefore 'marker changed despite concurrency denial'
+        Assert-True ((Get-Content -LiteralPath (Join-Path $repo '.github/workflows/release.yml') -Raw) -like '*# concurrent change*') 'concurrent change was overwritten'
     }
 
     Invoke-Test 'CURRENT requires canonical managed inventory and project roles' {

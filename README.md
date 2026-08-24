@@ -36,6 +36,7 @@ pwsh -NoProfile -File scripts/Enable-EngineeringPipeline.ps1 `
 ```
 
 Add `-Apply -AuthorizeNew` for an authorized new repository, or `-Apply -AuthorizeExisting` only when the named existing repository has explicit enrollment authority.
+For a current enrollment with a requested pin or profile change, preview reports the exact changed paths. Authorized existing Apply replaces only those managed files and restores the prior bytes if any step fails.
 
 ## Local client integration
 
