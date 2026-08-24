@@ -1,0 +1,15 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: hoanganh132/engineering-automation/.github/workflows/reusable-ci.yml@__AUTOMATION_REF__
+    with:
+      manifest_path: .engineering/pipeline.json

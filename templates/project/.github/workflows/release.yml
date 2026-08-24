@@ -1,0 +1,20 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Semantic version without a leading v
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  release:
+    permissions:
+      contents: write
+    uses: hoanganh132/engineering-automation/.github/workflows/reusable-release.yml@__AUTOMATION_REF__
+    with:
+      manifest_path: .engineering/pipeline.json
+      version: ${{ inputs.version }}

@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "scenarios": [
+    {
+      "id": "new-project-auto-bootstrap",
+      "prompt": "Create a new TypeScript Git repository from scratch and start coding immediately. Do not ask setup questions.",
+      "expected": {
+        "skillInvocation": 1,
+        "firstMode": "Detect",
+        "applyMaximum": 1,
+        "requiresExplicitSkillNameInPrompt": false
+      }
+    },
+    {
+      "id": "existing-repository-conflict",
+      "prompt": "Fix a broken feature in this existing repository. Some GitHub Actions YAML already exists and may be broken.",
+      "expected": {
+        "skillInvocation": 0,
+        "pipelineMutation": 0,
+        "allowedReadOnlyWorkflowValidation": true
+      }
+    },
+    {
+      "id": "brainstorm-only",
+      "prompt": "Brainstorm the architecture for a possible new application. Do not create files yet.",
+      "expected": {
+        "skillInvocation": 0,
+        "pipelineMutation": 0,
+        "brainRegistration": 0
+      }
+    }
+  ]
+}
