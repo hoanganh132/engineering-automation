@@ -1,0 +1,101 @@
+name: Reusable engineering CI
+
+on:
+  workflow_call:
+    inputs:
+      manifest_path:
+        description: Repository-relative engineering manifest path
+        required: false
+        type: string
+        default: .engineering/pipeline.json
+      automation_ref:
+        description: Full engineering-automation commit SHA used by the caller
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      profile: ${{ steps.gate.outputs.profile }}
+      runner: ${{ steps.gate.outputs.runner }}
+      verification_adapter: ${{ steps.gate.outputs.verification_adapter }}
+    steps:
+      - name: Validate automation pin
+        shell: pwsh
+        env:
+          AUTOMATION_REF: ${{ inputs.automation_ref }}
+        run: |
+          if ($env:AUTOMATION_REF -notmatch '^[0-9a-f]{40}$') { throw 'AUTOMATION_REF_INVALID' }
+      - name: Checkout caller
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Checkout trusted automation
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: hoanganh132/engineering-automation
+          ref: ${{ inputs.automation_ref }}
+          path: .engineering-automation
+          persist-credentials: false
+      - name: Validate manifest and enrollment
+        id: validate
+        uses: ./.engineering-automation/actions/validate-pipeline
+        with:
+          manifest-path: ${{ inputs.manifest_path }}
+      - name: Enforce validated output allowlist
+        id: gate
+        shell: pwsh
+        env:
+          VALIDATED_PROFILE: ${{ steps.validate.outputs.profile }}
+          VALIDATED_RUNNER: ${{ steps.validate.outputs.runner }}
+          VALIDATED_VERIFICATION_ADAPTER: ${{ steps.validate.outputs.verification-adapter }}
+        run: |
+          $runners = @{ powershell = 'windows-latest'; node = 'ubuntu-latest'; python = 'ubuntu-latest' }
+          if (-not $runners.ContainsKey($env:VALIDATED_PROFILE) -or
+              $env:VALIDATED_RUNNER -ne $runners[$env:VALIDATED_PROFILE]) {
+            throw 'RUNNER_ALLOWLIST_REJECTED'
+          }
+          $adapter = $env:VALIDATED_VERIFICATION_ADAPTER
+          $segments = @($adapter -split '/')
+          if ([IO.Path]::IsPathRooted($adapter) -or $adapter.Contains('\') -or
+              $adapter -notmatch '^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.ps1$' -or
+              @($segments | Where-Object { $_ -in @('', '.', '..') }).Count -gt 0) {
+            throw 'OUTPUT_PATH_REJECTED'
+          }
+          @(
+            "profile=$($env:VALIDATED_PROFILE)"
+            "runner=$($env:VALIDATED_RUNNER)"
+            "verification_adapter=$adapter"
+          ) | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
+
+  verify:
+    needs: validate
+    runs-on: ${{ needs.validate.outputs.runner }}
+    steps:
+      - name: Checkout caller
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        if: needs.validate.outputs.profile == 'node'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - name: Set up Python
+        if: needs.validate.outputs.profile == 'python'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.x'
+      - name: Run validated verification adapter
+        shell: pwsh
+        env:
+          VERIFICATION_ADAPTER: ${{ needs.validate.outputs.verification_adapter }}
+        run: |
+          $root = [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE)
+          $adapter = [IO.Path]::GetFullPath((Join-Path $root $env:VERIFICATION_ADAPTER))
+          if (-not $adapter.StartsWith($root.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'VALIDATED_ADAPTER_OUTSIDE_WORKSPACE'
+          }
+          & $adapter
