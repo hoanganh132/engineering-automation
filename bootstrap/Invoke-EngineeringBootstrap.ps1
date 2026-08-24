@@ -2,9 +2,10 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Detect', 'Preview', 'Apply', 'SessionFacts', 'Verify')][string]$Mode,
     [string]$TargetPath = '.',
+    [ValidateSet('exclusive', 'coexist')][string]$WorkflowMode = 'exclusive',
     [string]$Profile = 'powershell',
     [string]$VerificationAdapter = '.engineering/ci/verify.ps1',
-    [string]$PackagingAdapter = '.engineering/ci/package.ps1',
+    [AllowEmptyString()][string]$PackagingAdapter = '',
     [string]$UserProfileRoot = $env:USERPROFILE,
     [Parameter(Mandatory)][string]$ExpectedLauncherSha,
     [Parameter(Mandatory)][string]$ManifestPath,
@@ -118,6 +119,13 @@ try {
     }
     if ($null -eq $entrypointFull) { Stop-Launcher -RuleId 'RUNTIME_ENTRYPOINT_UNLISTED' }
 
+    if ($WorkflowMode -eq 'exclusive' -and [string]::IsNullOrWhiteSpace($PackagingAdapter)) {
+        $PackagingAdapter = '.engineering/ci/package.ps1'
+    }
+    elseif ($WorkflowMode -eq 'coexist' -and -not [string]::IsNullOrWhiteSpace($PackagingAdapter)) {
+        Stop-Launcher -RuleId 'COEXIST_PACKAGING_NOT_ALLOWED'
+    }
+
     $skillFiles = @($manifest.skillFiles)
     if ($skillFiles.Count -lt 1 -or $skillFiles.Count -gt 32) { Stop-Launcher -RuleId 'SKILL_INVENTORY_INVALID' }
     $userRoot = [IO.Path]::GetFullPath($UserProfileRoot)
@@ -140,11 +148,12 @@ try {
         '-NoProfile', '-File', $entrypointFull,
         '-Mode', $Mode,
         '-TargetPath', $TargetPath,
+        '-WorkflowMode', $WorkflowMode,
         '-Profile', $Profile,
         '-VerificationAdapter', $VerificationAdapter,
-        '-PackagingAdapter', $PackagingAdapter,
         '-AutomationRef', $automationRef
     )
+    if ($WorkflowMode -eq 'exclusive') { $runtimeArguments += @('-PackagingAdapter', $PackagingAdapter) }
     if ($AuthorizeNew) { $runtimeArguments += '-AuthorizeNew' }
     if ($AuthorizeExisting) { $runtimeArguments += '-AuthorizeExisting' }
     if ($Json) { $runtimeArguments += '-Json' }

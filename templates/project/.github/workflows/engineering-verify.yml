@@ -1,0 +1,20 @@
+name: Engineering Verify
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engineering-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engineering-verify:
+    uses: hoanganh132/engineering-automation/.github/workflows/reusable-ci.yml@__AUTOMATION_REF__
+    with:
+      manifest_path: .engineering/pipeline.json
+      automation_ref: __AUTOMATION_REF__

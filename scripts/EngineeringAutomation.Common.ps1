@@ -1,11 +1,15 @@
 Set-StrictMode -Version Latest
 
 $script:EngineeringToolingVersion = '0.1.0'
-$script:EngineeringManagedInventory = @(
+$script:EngineeringExclusiveManagedInventory = @(
     [pscustomobject]@{ Role = 'ci-workflow'; Path = '.github/workflows/ci.yml'; HashMode = 'text-lf' },
     [pscustomobject]@{ Role = 'release-workflow'; Path = '.github/workflows/release.yml'; HashMode = 'text-lf' },
     [pscustomobject]@{ Role = 'dependency-updates'; Path = '.github/dependabot.yml'; HashMode = 'text-lf' }
 )
+$script:EngineeringCoexistManagedInventory = @(
+    [pscustomobject]@{ Role = 'engineering-verification-workflow'; Path = '.github/workflows/engineering-verify.yml'; HashMode = 'text-lf' }
+)
+$script:EngineeringManagedInventory = $script:EngineeringExclusiveManagedInventory
 $script:EngineeringManagedPaths = @($script:EngineeringManagedInventory | ForEach-Object { $_.Path })
 $script:EngineeringProfileRunners = @{
     powershell = 'windows-latest'
@@ -168,16 +172,23 @@ function Get-EngineeringTemplateRoot {
     return Join-Path $repositoryRoot 'templates/project'
 }
 
+function Get-EngineeringManagedInventory {
+    param([Parameter(Mandatory)][ValidateSet('exclusive', 'coexist')][string]$WorkflowMode)
+    if ($WorkflowMode -eq 'coexist') { return @($script:EngineeringCoexistManagedInventory) }
+    return @($script:EngineeringExclusiveManagedInventory)
+}
+
 function Get-EngineeringDesiredManagedFiles {
     param(
         [Parameter(Mandatory)][string]$Profile,
-        [Parameter(Mandatory)][string]$AutomationRef
+        [Parameter(Mandatory)][string]$AutomationRef,
+        [ValidateSet('exclusive', 'coexist')][string]$WorkflowMode = 'exclusive'
     )
     if (@($script:EngineeringProfileRunners.Keys) -cnotcontains $Profile) { throw 'PROFILE_UNSUPPORTED' }
     if ($AutomationRef -notmatch '^[0-9a-f]{40}$') { throw 'AUTOMATION_REF_INVALID' }
     $templateRoot = Get-EngineeringTemplateRoot
     $result = [ordered]@{}
-    foreach ($inventoryEntry in $script:EngineeringManagedInventory) {
+    foreach ($inventoryEntry in @(Get-EngineeringManagedInventory -WorkflowMode $WorkflowMode)) {
         $relative = [string]$inventoryEntry.Path
         $templatePath = Join-Path $templateRoot $relative
         if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf)) { throw 'TEMPLATE_MISSING' }
@@ -219,22 +230,33 @@ function Get-EngineeringEnrollmentResult {
         if ([string]$marker.automationRef -notmatch '^[0-9a-f]{40}$') { return [pscustomobject]@{ State = 'STALE'; Reason = 'AUTOMATION_REF_INVALID'; Marker = $marker } }
         if ([string]$marker.artifactRoot -ne '.engineering/artifacts') { return [pscustomobject]@{ State = 'STALE'; Reason = 'ARTIFACT_ROOT_MISMATCH'; Marker = $marker } }
 
+        $workflowMode = 'exclusive'
+        if (@($marker.PSObject.Properties.Name) -contains 'workflowMode') { $workflowMode = [string]$marker.workflowMode }
+        if ($workflowMode -cnotin @('exclusive', 'coexist')) { return [pscustomobject]@{ State = 'UNSUPPORTED'; Reason = 'WORKFLOW_MODE_UNSUPPORTED'; Marker = $marker } }
+
         $verificationAdapter = ConvertTo-EngineeringCanonicalRelativePath -RelativePath ([string]$marker.verificationAdapter)
-        $packagingAdapter = ConvertTo-EngineeringCanonicalRelativePath -RelativePath ([string]$marker.packagingAdapter)
+        $packagingAdapter = $null
+        if ($workflowMode -eq 'exclusive') {
+            $packagingAdapter = ConvertTo-EngineeringCanonicalRelativePath -RelativePath ([string]$marker.packagingAdapter)
+        }
+        elseif (-not [string]::IsNullOrEmpty([string]$marker.packagingAdapter)) {
+            return [pscustomobject]@{ State = 'STALE'; Reason = 'PROJECT_INVENTORY_MISMATCH'; Marker = $marker }
+        }
         if ([string]$marker.verificationAdapter -cne $verificationAdapter -or
-            [string]$marker.packagingAdapter -cne $packagingAdapter -or
-            $verificationAdapter -eq $packagingAdapter -or
+            ($workflowMode -eq 'exclusive' -and [string]$marker.packagingAdapter -cne $packagingAdapter) -or
+            ($workflowMode -eq 'exclusive' -and $verificationAdapter -eq $packagingAdapter) -or
             [IO.Path]::GetExtension($verificationAdapter) -ne '.ps1' -or
-            [IO.Path]::GetExtension($packagingAdapter) -ne '.ps1') {
+            ($workflowMode -eq 'exclusive' -and [IO.Path]::GetExtension($packagingAdapter) -ne '.ps1')) {
             return [pscustomobject]@{ State = 'STALE'; Reason = 'PROJECT_INVENTORY_MISMATCH'; Marker = $marker }
         }
 
-        $desired = Get-EngineeringDesiredManagedFiles -Profile ([string]$marker.profile) -AutomationRef ([string]$marker.automationRef)
+        $inventory = @(Get-EngineeringManagedInventory -WorkflowMode $workflowMode)
+        $desired = Get-EngineeringDesiredManagedFiles -Profile ([string]$marker.profile) -AutomationRef ([string]$marker.automationRef) -WorkflowMode $workflowMode
         $managed = @($marker.managedFiles)
-        if ($managed.Count -ne $script:EngineeringManagedInventory.Count) { return [pscustomobject]@{ State = 'STALE'; Reason = 'MANAGED_INVENTORY_MISMATCH'; Marker = $marker } }
-        for ($index = 0; $index -lt $script:EngineeringManagedInventory.Count; $index++) {
+        if ($managed.Count -ne $inventory.Count) { return [pscustomobject]@{ State = 'STALE'; Reason = 'MANAGED_INVENTORY_MISMATCH'; Marker = $marker } }
+        for ($index = 0; $index -lt $inventory.Count; $index++) {
             $entry = $managed[$index]
-            $expected = $script:EngineeringManagedInventory[$index]
+            $expected = $inventory[$index]
             if (-not (Test-EngineeringObjectHasProperties -Value $entry -Names @('role', 'path', 'hashMode', 'sha256')) -or
                 [string]$entry.role -cne [string]$expected.Role -or
                 [string]$entry.path -cne [string]$expected.Path -or
@@ -252,8 +274,10 @@ function Get-EngineeringEnrollmentResult {
         }
 
         $projectRequirements = @(
-            [pscustomobject]@{ Role = 'verification'; Path = $verificationAdapter; HashMode = 'text-lf' },
-            [pscustomobject]@{ Role = 'packaging'; Path = $packagingAdapter; HashMode = 'text-lf' }
+            [pscustomobject]@{ Role = 'verification'; Path = $verificationAdapter; HashMode = 'text-lf' }
+            if ($workflowMode -eq 'exclusive') {
+                [pscustomobject]@{ Role = 'packaging'; Path = $packagingAdapter; HashMode = 'text-lf' }
+            }
         )
         $projectFiles = @($marker.projectFiles)
         if ($projectFiles.Count -ne $projectRequirements.Count) {

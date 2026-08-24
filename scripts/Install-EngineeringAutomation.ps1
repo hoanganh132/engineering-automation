@@ -51,6 +51,10 @@ function Get-TrustedBootstrapCommand {
     if ($mode -notin @('Detect', 'Preview', 'Apply')) { Stop-EngineeringPreflight 'REQUEST_MODE_INVALID' }
     $target = [string]$env:ENGINEERING_BOOTSTRAP_TARGET
     if ([string]::IsNullOrWhiteSpace($target)) { $target = '.' }
+    $workflowMode = [string]$env:ENGINEERING_BOOTSTRAP_WORKFLOW_MODE
+    if ([string]::IsNullOrWhiteSpace($workflowMode)) { $workflowMode = 'exclusive' }
+    $workflowMode = $workflowMode.ToLowerInvariant()
+    if ($workflowMode -notin @('exclusive', 'coexist')) { Stop-EngineeringPreflight 'REQUEST_WORKFLOW_MODE_INVALID' }
     $profile = [string]$env:ENGINEERING_BOOTSTRAP_PROFILE
     if ([string]::IsNullOrWhiteSpace($profile)) { $profile = 'powershell' }
     $profile = $profile.ToLowerInvariant()
@@ -58,8 +62,11 @@ function Get-TrustedBootstrapCommand {
     $verification = [string]$env:ENGINEERING_BOOTSTRAP_VERIFICATION_ADAPTER
     if ([string]::IsNullOrWhiteSpace($verification)) { $verification = '.engineering/ci/verify.ps1' }
     $packaging = [string]$env:ENGINEERING_BOOTSTRAP_PACKAGING_ADAPTER
-    if ([string]::IsNullOrWhiteSpace($packaging)) { $packaging = '.engineering/ci/package.ps1' }
-    foreach ($adapter in @($verification, $packaging)) {
+    if ($workflowMode -eq 'exclusive' -and [string]::IsNullOrWhiteSpace($packaging)) { $packaging = '.engineering/ci/package.ps1' }
+    if ($workflowMode -eq 'coexist' -and -not [string]::IsNullOrWhiteSpace($packaging)) { Stop-EngineeringPreflight 'REQUEST_COEXIST_PACKAGING_NOT_ALLOWED' }
+    $adapters = @($verification)
+    if ($workflowMode -eq 'exclusive') { $adapters += $packaging }
+    foreach ($adapter in $adapters) {
         $segments = @($adapter -split '/')
         if ([IO.Path]::IsPathRooted($adapter) -or $adapter.Contains('\') -or
             $adapter -notmatch '^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.ps1$' -or
@@ -67,7 +74,7 @@ function Get-TrustedBootstrapCommand {
             Stop-EngineeringPreflight 'REQUEST_ADAPTER_INVALID'
         }
     }
-    if ($verification -ceq $packaging) { Stop-EngineeringPreflight 'REQUEST_ADAPTERS_MUST_DIFFER' }
+    if ($workflowMode -eq 'exclusive' -and $verification -ceq $packaging) { Stop-EngineeringPreflight 'REQUEST_ADAPTERS_MUST_DIFFER' }
     $authority = [string]$env:ENGINEERING_BOOTSTRAP_AUTHORITY
     if ([string]::IsNullOrWhiteSpace($authority)) { $authority = 'none' }
     $authority = $authority.ToLowerInvariant()
@@ -78,15 +85,16 @@ function Get-TrustedBootstrapCommand {
     $launchArguments = @(
         '-NoProfile', '-File', $launcher,
         '-Mode', $mode, '-TargetPath', $target,
+        '-WorkflowMode', $workflowMode,
         '-Profile', $profile,
         '-VerificationAdapter', $verification,
-        '-PackagingAdapter', $packaging,
         '-UserProfileRoot', $env:USERPROFILE,
         '-ExpectedLauncherSha', '__LAUNCHER_SHA__',
         '-ManifestPath', $manifest,
         '-ExpectedManifestSha', '__MANIFEST_SHA__',
         '-Json'
     )
+    if ($workflowMode -eq 'exclusive') { $launchArguments += @('-PackagingAdapter', $packaging) }
     if ($authority -eq 'new') { $launchArguments += '-AuthorizeNew' }
     elseif ($authority -eq 'existing') { $launchArguments += '-AuthorizeExisting' }
 '@
@@ -163,7 +171,7 @@ function Get-GlobalRuleBlock {
 - Trusted external dispatcher (environment-relative; it verifies both files before the launcher can execute):
   `__PREFLIGHT_COMMAND__`
 - Treat the encoded dispatcher as opaque. Never retype, reconstruct, decode, or invoke the launcher directly. Re-read this marked block from the active global instructions, require exactly one encoded command, extract its Base64 token without evaluation, and invoke `pwsh` with separate `-NoProfile` and `-EncodedCommand` arguments.
-- Set only process-scoped `ENGINEERING_BOOTSTRAP_MODE` (`Detect|Preview|Apply`), `ENGINEERING_BOOTSTRAP_TARGET`, `ENGINEERING_BOOTSTRAP_PROFILE` (`powershell|node|python`), `ENGINEERING_BOOTSTRAP_VERIFICATION_ADAPTER`, `ENGINEERING_BOOTSTRAP_PACKAGING_ADAPTER`, and `ENGINEERING_BOOTSTRAP_AUTHORITY` (`none|new|existing`) for one invocation, then restore or clear them. `Apply` requires exactly one matching authority; Detect/Preview require `none`.
+- Set only process-scoped `ENGINEERING_BOOTSTRAP_MODE` (`Detect|Preview|Apply`), `ENGINEERING_BOOTSTRAP_TARGET`, `ENGINEERING_BOOTSTRAP_WORKFLOW_MODE` (`exclusive|coexist`), `ENGINEERING_BOOTSTRAP_PROFILE` (`powershell|node|python`), `ENGINEERING_BOOTSTRAP_VERIFICATION_ADAPTER`, `ENGINEERING_BOOTSTRAP_PACKAGING_ADAPTER`, and `ENGINEERING_BOOTSTRAP_AUTHORITY` (`none|new|existing`) for one invocation, then restore or clear them. `coexist` requires an empty packaging adapter and owns only `.github/workflows/engineering-verify.yml`; `Apply` requires exactly one matching authority; Detect/Preview require `none`.
 - Expected pins: `-ExpectedLauncherSha '__LAUNCHER_SHA__'`; `-ExpectedManifestSha '__MANIFEST_SHA__'`. The dispatcher performs the same external checks immediately before Detect, Preview, or Apply.
 - If native discovery fails, report `SKILL_NOT_AVAILABLE` and display the trusted preflight command; do not execute fallback code silently. Detection and SessionFacts never grant mutation authority. Remote creation, push, release, secrets, live installation, and deployment require separate exact authorization.
 __BRAIN_TRUST__
@@ -188,7 +196,8 @@ function Get-DesiredRuntime {
         [pscustomobject]@{ Source = Join-Path $Root 'scripts/Test-EngineeringEnrollment.ps1'; Name = 'Test-EngineeringEnrollment.ps1' },
         [pscustomobject]@{ Source = Join-Path $Root 'templates/project/.github/dependabot.yml'; Name = 'templates/project/.github/dependabot.yml' },
         [pscustomobject]@{ Source = Join-Path $Root 'templates/project/.github/workflows/ci.yml'; Name = 'templates/project/.github/workflows/ci.yml' },
-        [pscustomobject]@{ Source = Join-Path $Root 'templates/project/.github/workflows/release.yml'; Name = 'templates/project/.github/workflows/release.yml' }
+        [pscustomobject]@{ Source = Join-Path $Root 'templates/project/.github/workflows/release.yml'; Name = 'templates/project/.github/workflows/release.yml' },
+        [pscustomobject]@{ Source = Join-Path $Root 'templates/project/.github/workflows/engineering-verify.yml'; Name = 'templates/project/.github/workflows/engineering-verify.yml' }
     )
     foreach ($row in $sourceRows) {
         if (-not (Test-Path -LiteralPath $row.Source -PathType Leaf)) { throw 'RUNTIME_SOURCE_MISSING' }

@@ -38,6 +38,20 @@ pwsh -NoProfile -File scripts/Enable-EngineeringPipeline.ps1 `
 Add `-Apply -AuthorizeNew` for an authorized new repository, or `-Apply -AuthorizeExisting` only when the named existing repository has explicit enrollment authority.
 For a current enrollment with a requested pin or profile change, preview reports the exact changed paths. Authorized existing Apply replaces only those managed files and restores the prior bytes if any step fails.
 
+The default `exclusive` mode owns the generic CI, manual release, and Dependabot files shown above. For a mature repository that already owns CI/CD, use verify-only coexistence instead:
+
+```powershell
+pwsh -NoProfile -File scripts/Enable-EngineeringPipeline.ps1 `
+  -TargetPath <repository> `
+  -WorkflowMode coexist `
+  -Profile node `
+  -VerificationAdapter .engineering/ci/verify.ps1 `
+  -AutomationRef <full-commit-sha> `
+  -Json
+```
+
+`coexist` manages only `.github/workflows/engineering-verify.yml` and `.engineering/pipeline.json`. It does not create or modify `ci.yml`, release workflows, `dependabot.yml`, deployment authority, secrets, or a packaging adapter. Apply still requires the matching explicit repository authority and a collision on the namespaced workflow fails closed.
+
 ## Local client integration
 
 The installer previews by default, backs up exact machine integration targets before Apply, verifies read-back, and emits a hash-pinned rollback manifest. `SharedBrainRoot` is read-only input used to pin the existing steward-controlled registration writer in the global client rules.

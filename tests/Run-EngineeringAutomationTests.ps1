@@ -532,6 +532,161 @@ if ($plan.RelativePath -eq '.github/workflows/release.yml' -and -not (Get-Variab
         Assert-Equal (Get-TreeFingerprint $repo) $before 'failed Apply left files or directories behind'
     }
 
+    Invoke-Test 'coexist enrollment preserves mature pipeline files and needs no packaging adapter' {
+        $repo = New-TestRepository -WithHead
+        Add-TestAdapters $repo
+        Remove-Item -LiteralPath (Join-Path $repo '.engineering/ci/package.ps1')
+        $workflowRoot = Join-Path $repo '.github/workflows'
+        New-Item -ItemType Directory -Path $workflowRoot -Force | Out-Null
+        $customFiles = [ordered]@{
+            '.github/workflows/ci.yml' = "name: Mature CI`n"
+            '.github/workflows/release.yml' = "name: Mature Release`n"
+            '.github/dependabot.yml' = "version: 2`n"
+        }
+        foreach ($entry in $customFiles.GetEnumerator()) {
+            $path = Join-Path $repo ([string]$entry.Key)
+            New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
+            [IO.File]::WriteAllText($path, [string]$entry.Value, [Text.UTF8Encoding]::new($false))
+        }
+        $customHashes = @{}
+        foreach ($relative in $customFiles.Keys) { $customHashes[$relative] = (Get-FileHash -LiteralPath (Join-Path $repo $relative) -Algorithm SHA256).Hash }
+
+        $before = Get-TreeFingerprint $repo
+        $preview = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-WorkflowMode', 'coexist', '-Profile', 'node', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-AutomationRef', $automationRef, '-Json')
+        Assert-Equal $preview.ExitCode 0 $preview.Raw
+        Assert-Equal $preview.Json.state 'PREVIEW_EXISTING' 'coexist did not preview an existing repository'
+        Assert-Equal ((@($preview.Json.files) | Sort-Object) -join "`n") ((@('.engineering/pipeline.json', '.github/workflows/engineering-verify.yml') | Sort-Object) -join "`n") 'coexist preview proposed the wrong paths'
+        Assert-Equal (Get-TreeFingerprint $repo) $before 'coexist preview mutated the repository'
+
+        $apply = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-WorkflowMode', 'coexist', '-Profile', 'node', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeExisting', '-Json')
+        Assert-Equal $apply.ExitCode 0 $apply.Raw
+        Assert-Equal $apply.Json.state 'APPLIED' 'coexist Apply failed'
+        foreach ($relative in $customFiles.Keys) {
+            Assert-Equal (Get-FileHash -LiteralPath (Join-Path $repo $relative) -Algorithm SHA256).Hash $customHashes[$relative] "coexist changed $relative"
+        }
+        Assert-True (Test-Path -LiteralPath (Join-Path $repo '.github/workflows/engineering-verify.yml') -PathType Leaf) 'namespaced verification workflow missing'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $repo '.github/workflows/engineering-release.yml'))) 'coexist created release authority'
+        $marker = Get-Content -LiteralPath (Join-Path $repo '.engineering/pipeline.json') -Raw | ConvertFrom-Json
+        Assert-Equal $marker.workflowMode 'coexist' 'marker did not persist coexist mode'
+        Assert-True ([string]::IsNullOrEmpty([string]$marker.packagingAdapter)) 'coexist marker retained a packaging adapter'
+        Assert-Equal @($marker.projectFiles).Count 1 'coexist marker did not record exactly one project adapter'
+        Assert-Equal @($marker.managedFiles).Count 1 'coexist marker did not record exactly one managed workflow'
+
+        $validation = Invoke-AutomationScript $testScript @('-TargetPath', $repo, '-Json')
+        Assert-Equal $validation.ExitCode 0 $validation.Raw
+        $detect = Invoke-AutomationScript $stateScript @('-TargetPath', $repo, '-Json')
+        Assert-Equal $detect.ExitCode 0 $detect.Raw
+        Assert-Equal $detect.Json.state 'CURRENT' 'default Detect did not recognize the persisted coexist enrollment'
+        Assert-Equal $detect.Json.workflowMode 'coexist' 'Detect did not report the persisted coexist ownership mode'
+        $repeat = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-WorkflowMode', 'coexist', '-Profile', 'node', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-AutomationRef', $automationRef, '-Json')
+        Assert-Equal $repeat.ExitCode 0 $repeat.Raw
+        Assert-Equal $repeat.Json.state 'ENROLLMENT_CURRENT' 'coexist repeat preview was not current'
+
+        $nextRef = '2222222222222222222222222222222222222222'
+        $upgradePreview = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-WorkflowMode', 'coexist', '-Profile', 'node', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-AutomationRef', $nextRef, '-Json')
+        Assert-Equal $upgradePreview.ExitCode 0 $upgradePreview.Raw
+        Assert-Equal $upgradePreview.Json.state 'REPAIR_PREVIEW' 'coexist ref upgrade did not require explicit authorization'
+        Assert-Equal ((@($upgradePreview.Json.files) | Sort-Object) -join "`n") ((@('.engineering/pipeline.json', '.github/workflows/engineering-verify.yml') | Sort-Object) -join "`n") 'coexist ref upgrade proposed the wrong paths'
+
+        $upgrade = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-WorkflowMode', 'coexist', '-Profile', 'node', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-AutomationRef', $nextRef, '-Apply', '-AuthorizeExisting', '-Json')
+        Assert-Equal $upgrade.ExitCode 0 $upgrade.Raw
+        Assert-Equal $upgrade.Json.state 'APPLIED' 'authorized coexist ref upgrade did not apply'
+        foreach ($relative in $customFiles.Keys) {
+            Assert-Equal (Get-FileHash -LiteralPath (Join-Path $repo $relative) -Algorithm SHA256).Hash $customHashes[$relative] "coexist upgrade changed $relative"
+        }
+        $upgradedMarker = Get-Content -LiteralPath (Join-Path $repo '.engineering/pipeline.json') -Raw | ConvertFrom-Json
+        Assert-Equal $upgradedMarker.automationRef $nextRef 'coexist upgrade did not persist the new immutable ref'
+        Assert-Equal $upgradedMarker.workflowMode 'coexist' 'coexist upgrade changed workflow ownership mode'
+        $upgradedValidation = Invoke-AutomationScript $testScript @('-TargetPath', $repo, '-Json')
+        Assert-Equal $upgradedValidation.ExitCode 0 $upgradedValidation.Raw
+        Assert-Equal $upgradedValidation.Json.state 'CURRENT' 'upgraded coexist enrollment is not current'
+    }
+
+    Invoke-Test 'coexist namespaced workflow collision fails closed without writes' {
+        $repo = New-TestRepository -WithHead
+        Add-TestAdapters $repo
+        Remove-Item -LiteralPath (Join-Path $repo '.engineering/ci/package.ps1')
+        $path = Join-Path $repo '.github/workflows/engineering-verify.yml'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
+        [IO.File]::WriteAllText($path, "name: Existing namespaced workflow`n", [Text.UTF8Encoding]::new($false))
+        $before = Get-TreeFingerprint $repo
+        $result = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-WorkflowMode', 'coexist', '-Profile', 'node', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeExisting', '-Json')
+        Assert-Equal $result.ExitCode 2 $result.Raw
+        Assert-Equal $result.Json.state 'CONFLICT' 'namespaced collision did not fail closed'
+        Assert-Equal (Get-TreeFingerprint $repo) $before 'collision changed repository files'
+    }
+
+    Invoke-Test 'coexist Detect classifies mature custom CI without claiming ownership' {
+        $repo = New-TestRepository -WithHead
+        $path = Join-Path $repo '.github/workflows/ci.yml'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
+        [IO.File]::WriteAllText($path, "name: Mature CI`n", [Text.UTF8Encoding]::new($false))
+        $exclusive = Invoke-AutomationScript $stateScript @('-TargetPath', $repo, '-Json')
+        Assert-Equal $exclusive.ExitCode 0 $exclusive.Raw
+        Assert-Equal $exclusive.Json.state 'CONFLICT' 'exclusive Detect did not protect existing CI'
+        Assert-Equal $exclusive.Json.workflowMode 'exclusive' 'exclusive Detect did not report its selected ownership mode'
+        $coexist = Invoke-AutomationScript $stateScript @('-TargetPath', $repo, '-WorkflowMode', 'coexist', '-Json')
+        Assert-Equal $coexist.ExitCode 0 $coexist.Raw
+        Assert-Equal $coexist.Json.state 'UNMANAGED_EXISTING' 'coexist Detect claimed mature CI ownership'
+        Assert-Equal $coexist.Json.workflowMode 'coexist' 'coexist Detect did not report its selected ownership mode'
+    }
+
+    Invoke-Test 'coexist failed Apply removes only newly owned paths' {
+        $repo = New-TestRepository -WithHead
+        Add-TestAdapters $repo
+        Remove-Item -LiteralPath (Join-Path $repo '.engineering/ci/package.ps1')
+        $customPath = Join-Path $repo '.github/workflows/ci.yml'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $customPath) -Force | Out-Null
+        [IO.File]::WriteAllText($customPath, "name: Mature CI`n", [Text.UTF8Encoding]::new($false))
+        New-Item -ItemType Directory -Path (Join-Path $repo '.engineering/pipeline.json') | Out-Null
+        $before = Get-TreeFingerprint $repo
+        $result = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-WorkflowMode', 'coexist', '-Profile', 'node', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeExisting', '-Json')
+        Assert-Equal $result.ExitCode 4 $result.Raw
+        Assert-Equal (Get-TreeFingerprint $repo) $before 'coexist rollback changed custom files or left namespaced artifacts'
+    }
+
+    Invoke-Test 'workflow ownership mode cannot be changed implicitly' {
+        $repo = New-TestRepository -WithHead
+        Add-TestAdapters $repo
+        $apply = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeExisting', '-Json')
+        Assert-Equal $apply.ExitCode 0 $apply.Raw
+        $before = Get-TreeFingerprint $repo
+        $switch = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-WorkflowMode', 'coexist', '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeExisting', '-Json')
+        Assert-Equal $switch.ExitCode 4 $switch.Raw
+        Assert-Equal $switch.Json.state 'UNSUPPORTED' 'workflow ownership mode change did not fail closed'
+        Assert-Equal $switch.Json.reason 'WORKFLOW_MODE_CHANGE_NOT_SUPPORTED' 'workflow ownership mode change reported the wrong reason'
+        Assert-Equal (Get-TreeFingerprint $repo) $before 'workflow ownership mode change mutated managed files'
+    }
+
+    Invoke-Test 'legacy exclusive marker without workflowMode remains current' {
+        $repo = New-TestRepository
+        Add-TestAdapters $repo
+        $apply = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeNew', '-Json')
+        Assert-Equal $apply.ExitCode 0 $apply.Raw
+        $markerPath = Join-Path $repo '.engineering/pipeline.json'
+        $marker = Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json
+        $marker.PSObject.Properties.Remove('workflowMode')
+        [IO.File]::WriteAllText($markerPath, (($marker | ConvertTo-Json -Depth 12) + "`n"), [Text.UTF8Encoding]::new($false))
+        $validation = Invoke-AutomationScript $testScript @('-TargetPath', $repo, '-Json')
+        Assert-Equal $validation.ExitCode 0 $validation.Raw
+        Assert-Equal $validation.Json.state 'CURRENT' 'legacy exclusive marker was not backward-compatible'
+    }
+
+    Invoke-Test 'workflow mode marker must use canonical lowercase' {
+        $repo = New-TestRepository
+        Add-TestAdapters $repo
+        $apply = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeNew', '-Json')
+        Assert-Equal $apply.ExitCode 0 $apply.Raw
+        $markerPath = Join-Path $repo '.engineering/pipeline.json'
+        $marker = Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json
+        $marker.workflowMode = 'Exclusive'
+        [IO.File]::WriteAllText($markerPath, (($marker | ConvertTo-Json -Depth 12) + "`n"), [Text.UTF8Encoding]::new($false))
+        $validation = Invoke-AutomationScript $testScript @('-TargetPath', $repo, '-Json')
+        Assert-Equal $validation.ExitCode 4 $validation.Raw
+        Assert-Equal $validation.Json.state 'UNSUPPORTED' 'mixed-case workflow mode was accepted as canonical'
+        Assert-Equal $validation.Json.reason 'WORKFLOW_MODE_UNSUPPORTED' 'mixed-case workflow mode reported the wrong reason'
+    }
+
     Invoke-Test 'tampered managed file is STALE and is not repaired implicitly' {
         $repo = New-TestRepository
         Add-TestAdapters $repo

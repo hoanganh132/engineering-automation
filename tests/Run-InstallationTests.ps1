@@ -230,12 +230,13 @@ try {
             Assert-True ($rules -like '*Treat the encoded dispatcher as opaque*Never retype*reconstruct*decode*') 'global rules do not prevent dispatcher transcription'
             Assert-True ($rules.Contains('extract its Base64 token without evaluation')) 'global rules do not prohibit evaluating the marked command'
             Assert-True ($rules.Contains('invoke `pwsh` with separate `-NoProfile` and `-EncodedCommand` arguments')) 'global rules do not require safe exact-token execution'
-            Assert-True ($rules.Contains('ENGINEERING_BOOTSTRAP_MODE') -and $rules.Contains('ENGINEERING_BOOTSTRAP_AUTHORITY')) 'global rules omit the allowlisted dispatcher request contract'
+            Assert-True ($rules.Contains('ENGINEERING_BOOTSTRAP_MODE') -and $rules.Contains('ENGINEERING_BOOTSTRAP_WORKFLOW_MODE') -and $rules.Contains('ENGINEERING_BOOTSTRAP_AUTHORITY')) 'global rules omit the allowlisted dispatcher request contract'
         }
         $skillText = Get-Content -LiteralPath (Join-Path $canonicalSkill 'SKILL.md') -Raw
         Assert-True ($skillText -like '*Treat the encoded dispatcher as opaque*Never retype*reconstruct*decode*') 'canonical skill does not prevent dispatcher transcription'
         Assert-True ($skillText.Contains('extract its Base64 token without evaluation')) 'canonical skill does not prohibit evaluating the marked command'
         Assert-True ($skillText.Contains('invoke `pwsh` with separate `-NoProfile` and `-EncodedCommand` arguments')) 'canonical skill does not require safe exact-token execution'
+        Assert-True ($skillText.Contains('coexist') -and $skillText.Contains('engineering-verify.yml')) 'canonical skill does not route mature custom-CI repositories to coexist mode'
         foreach ($value in @($result.Json.launcherSha256, $result.Json.manifestSha256)) {
             Assert-True ($value -match '^[0-9a-f]{64}$') 'installer did not return a digest'
             Assert-True ($claudeRules -like "*$value*") 'Claude rules do not pin the expected digest'
@@ -285,6 +286,7 @@ try {
         Assert-Equal $facts.ExitCode 0 $facts.Raw
         Assert-Equal $facts.Json.advisory $true 'session facts did not declare advisory status'
         Assert-Equal $facts.Json.authority 'none' 'session detector implied mutation authority'
+        Assert-Equal $facts.Json.workflowMode 'exclusive' 'session detector omitted the selected workflow ownership mode'
         Assert-Equal (Get-TreeFingerprint $target -IncludeMtime) $before 'session detector wrote to the target repository'
     }
 
@@ -530,6 +532,29 @@ try {
         Assert-Equal $apply.Json.state 'APPLIED' 'opaque dispatcher did not reach authorized Apply'
         $marker = Get-Content -LiteralPath (Join-Path $target '.engineering/pipeline.json') -Raw | ConvertFrom-Json
         Assert-Equal $marker.automationRef $automationRef 'installed runtime did not supply the configured automation ref'
+
+        $coexistTarget = New-TestDirectory -Prefix 'engineering-preflight-coexist-target'
+        & git -C $coexistTarget init -b main | Out-Null
+        Write-Utf8 (Join-Path $coexistTarget 'README.md') "# Existing`n"
+        & git -C $coexistTarget add -- README.md | Out-Null
+        & git -C $coexistTarget -c user.name='Automation Test' -c user.email='automation-test@example.invalid' commit -m 'test: existing' | Out-Null
+        Write-Utf8 (Join-Path $coexistTarget '.engineering/ci/verify.ps1') "Write-Output 'VERIFY_OK'`n"
+        Write-Utf8 (Join-Path $coexistTarget '.github/workflows/ci.yml') "name: Mature CI`n"
+        $customHash = (Get-FileHash -LiteralPath (Join-Path $coexistTarget '.github/workflows/ci.yml') -Algorithm SHA256).Hash
+        $coexistRequest = @{
+            ENGINEERING_BOOTSTRAP_MODE = 'Preview'
+            ENGINEERING_BOOTSTRAP_TARGET = $coexistTarget
+            ENGINEERING_BOOTSTRAP_WORKFLOW_MODE = 'coexist'
+            ENGINEERING_BOOTSTRAP_PROFILE = 'node'
+            ENGINEERING_BOOTSTRAP_VERIFICATION_ADAPTER = '.engineering/ci/verify.ps1'
+            ENGINEERING_BOOTSTRAP_PACKAGING_ADAPTER = ''
+            ENGINEERING_BOOTSTRAP_AUTHORITY = 'none'
+        }
+        $coexistPreview = Invoke-InstalledHook -Command $command -UserRoot $fixture.UserRoot -LocalRoot $fixture.LocalRoot -RequestEnvironment $coexistRequest
+        Assert-Equal $coexistPreview.ExitCode 0 $coexistPreview.Raw
+        Assert-Equal $coexistPreview.Json.state 'PREVIEW_EXISTING' 'opaque dispatcher did not route coexist Preview'
+        Assert-True (@($coexistPreview.Json.files) -contains '.github/workflows/engineering-verify.yml') 'coexist Preview omitted namespaced workflow'
+        Assert-Equal (Get-FileHash -LiteralPath (Join-Path $coexistTarget '.github/workflows/ci.yml') -Algorithm SHA256).Hash $customHash 'coexist Preview changed mature CI'
     }
 }
 finally {

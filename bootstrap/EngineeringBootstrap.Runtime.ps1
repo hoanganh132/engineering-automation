@@ -2,9 +2,10 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Detect', 'Preview', 'Apply', 'SessionFacts', 'Verify')][string]$Mode,
     [string]$TargetPath = '.',
+    [ValidateSet('exclusive', 'coexist')][string]$WorkflowMode = 'exclusive',
     [string]$Profile = 'powershell',
     [string]$VerificationAdapter = '.engineering/ci/verify.ps1',
-    [string]$PackagingAdapter = '.engineering/ci/package.ps1',
+    [AllowEmptyString()][string]$PackagingAdapter = '',
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$AutomationRef,
     [switch]$AuthorizeNew,
     [switch]$AuthorizeExisting,
@@ -44,13 +45,21 @@ if ($Mode -eq 'Verify') {
     exit 0
 }
 
+if ($WorkflowMode -eq 'exclusive' -and [string]::IsNullOrWhiteSpace($PackagingAdapter)) {
+    $PackagingAdapter = '.engineering/ci/package.ps1'
+}
+elseif ($WorkflowMode -eq 'coexist' -and -not [string]::IsNullOrWhiteSpace($PackagingAdapter)) {
+    Stop-Runtime -RuleId 'COEXIST_PACKAGING_NOT_ALLOWED'
+}
+
 if ($Mode -in @('Detect', 'SessionFacts')) {
-    $state = Invoke-ChildJson -Script $getStateScript -Arguments @('-TargetPath', $TargetPath, '-Json')
+    $state = Invoke-ChildJson -Script $getStateScript -Arguments @('-TargetPath', $TargetPath, '-WorkflowMode', $WorkflowMode, '-Json')
     if ($state.ExitCode -ne 0 -or $null -eq $state.Json) { Stop-Runtime -RuleId 'DETECT_FAILED' }
     if ($Mode -eq 'SessionFacts') {
         $facts = [ordered]@{
             schemaVersion = 1
             state = [string]$state.Json.state
+            workflowMode = [string]$state.Json.workflowMode
             managed = [bool]($state.Json.state -eq 'CURRENT')
             advisory = $true
             authority = 'none'
@@ -68,12 +77,13 @@ if ($Mode -in @('Detect', 'SessionFacts')) {
 if ($AuthorizeNew -and $AuthorizeExisting) { Stop-Runtime -RuleId 'AUTHORITY_AMBIGUOUS' }
 $enableArguments = @(
     '-TargetPath', $TargetPath,
+    '-WorkflowMode', $WorkflowMode,
     '-Profile', $Profile,
     '-VerificationAdapter', $VerificationAdapter,
-    '-PackagingAdapter', $PackagingAdapter,
     '-AutomationRef', $AutomationRef,
     '-Json'
 )
+if ($WorkflowMode -eq 'exclusive') { $enableArguments += @('-PackagingAdapter', $PackagingAdapter) }
 if ($Mode -eq 'Apply') {
     if (-not $AuthorizeNew -and -not $AuthorizeExisting) { Stop-Runtime -RuleId 'AUTHORITY_REQUIRED' }
     $enableArguments += '-Apply'

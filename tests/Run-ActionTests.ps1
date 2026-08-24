@@ -51,6 +51,16 @@ function New-EnrolledRepository {
     return $path
 }
 
+function New-CoexistRepository {
+    $path = New-TestDirectory
+    & git -C $path init -b main | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $path '.engineering/ci') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $path '.engineering/ci/verify.ps1'), "Write-Output 'verify'`n", [Text.UTF8Encoding]::new($false))
+    $apply = Invoke-JsonScript $enableScript @('-TargetPath', $path, '-WorkflowMode', 'coexist', '-Profile', 'node', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-AutomationRef', '2222222222222222222222222222222222222222', '-Apply', '-AuthorizeNew', '-Json')
+    if ($apply.ExitCode -ne 0) { throw "TEST_COEXIST_ENROLLMENT_FAILED $($apply.Raw)" }
+    return $path
+}
+
 function Set-MarkerProperty {
     param([string]$Repository, [string]$Name, $Value)
     $path = Join-Path $Repository '.engineering/pipeline.json'
@@ -88,6 +98,25 @@ try {
         Assert-Equal $result.Json.state 'VALID' 'valid manifest was rejected'
         Assert-Equal $result.Json.runner 'windows-latest' 'runner mapping is wrong'
         Assert-Equal $result.Json.verificationAdapter '.engineering/ci/verify.ps1' 'adapter output is wrong'
+    }
+
+    Invoke-Test 'validator accepts verify-only coexist manifest without release authority' {
+        $repo = New-CoexistRepository
+        $result = Invoke-JsonScript $validateScript @('-RepositoryPath', $repo, '-ManifestPath', '.engineering/pipeline.json', '-Json')
+        Assert-Equal $result.ExitCode 0 $result.Raw
+        Assert-Equal $result.Json.state 'VALID' 'verify-only coexist manifest was rejected'
+        Assert-Equal $result.Json.workflowMode 'coexist' 'validator did not expose coexist mode'
+        Assert-True ([string]::IsNullOrEmpty([string]$result.Json.packagingAdapter)) 'coexist validator exposed a packaging adapter'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $repo '.github/workflows/release.yml'))) 'coexist enrollment created generic release workflow'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $repo '.github/dependabot.yml'))) 'coexist enrollment created Dependabot ownership'
+    }
+
+    Invoke-Test 'validator rejects non-canonical workflow mode casing' {
+        $repo = New-EnrolledRepository
+        Set-MarkerProperty $repo 'workflowMode' 'Exclusive'
+        $result = Invoke-JsonScript $validateScript @('-RepositoryPath', $repo, '-ManifestPath', '.engineering/pipeline.json', '-Json')
+        Assert-Equal $result.ExitCode 2 $result.Raw
+        Assert-Equal $result.Json.ruleId 'WORKFLOW_MODE_UNSUPPORTED' 'mixed-case workflow mode did not fail at the workflow-mode boundary'
     }
 
     Invoke-Test 'validator rejects self-hosted runner without leaking content' {

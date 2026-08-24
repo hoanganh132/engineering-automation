@@ -49,6 +49,10 @@ try {
     $runner = $script:EngineeringProfileRunners[$profile]
     if ([string]$manifest.runner -ne $runner) { Stop-Validation -RuleId 'RUNNER_NOT_ALLOWLISTED' }
 
+    $workflowMode = 'exclusive'
+    if (@($manifest.PSObject.Properties.Name) -contains 'workflowMode') { $workflowMode = [string]$manifest.workflowMode }
+    if ($workflowMode -cnotin @('exclusive', 'coexist')) { Stop-Validation -RuleId 'WORKFLOW_MODE_UNSUPPORTED' }
+
     $verification = [string]$manifest.verificationAdapter
     $packaging = [string]$manifest.packagingAdapter
     try {
@@ -56,11 +60,16 @@ try {
         [void](Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $verification -MustExist)
     }
     catch { Stop-Validation -RuleId 'ADAPTER_PATH_INVALID' -SafePath '.engineering/ci/verify.ps1' }
-    try {
-        if (-not (Test-SafeOutputPath -Path $packaging -PowerShellFile)) { throw 'invalid' }
-        [void](Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $packaging -MustExist)
+    if ($workflowMode -eq 'exclusive') {
+        try {
+            if (-not (Test-SafeOutputPath -Path $packaging -PowerShellFile)) { throw 'invalid' }
+            [void](Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $packaging -MustExist)
+        }
+        catch { Stop-Validation -RuleId 'ADAPTER_PATH_INVALID' -SafePath '.engineering/ci/package.ps1' }
     }
-    catch { Stop-Validation -RuleId 'ADAPTER_PATH_INVALID' -SafePath '.engineering/ci/package.ps1' }
+    elseif (-not [string]::IsNullOrEmpty($packaging)) {
+        Stop-Validation -RuleId 'ADAPTER_PATH_INVALID' -SafePath '.engineering/ci/package.ps1'
+    }
 
     $artifactRoot = [string]$manifest.artifactRoot
     try {
@@ -84,6 +93,7 @@ try {
     $result = [ordered]@{
         schemaVersion = 1
         state = 'VALID'
+        workflowMode = $workflowMode
         profile = $profile
         runner = $runner
         verificationAdapter = $verification

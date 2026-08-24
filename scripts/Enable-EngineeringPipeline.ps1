@@ -1,9 +1,10 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$TargetPath,
+    [ValidateSet('exclusive', 'coexist')][string]$WorkflowMode = 'exclusive',
     [Parameter(Mandatory)][ValidateSet('powershell', 'node', 'python')][string]$Profile,
     [Parameter(Mandatory)][string]$VerificationAdapter,
-    [Parameter(Mandatory)][string]$PackagingAdapter,
+    [string]$PackagingAdapter = '.engineering/ci/package.ps1',
     [Parameter(Mandatory)][string]$AutomationRef,
     [switch]$Apply,
     [switch]$AuthorizeNew,
@@ -30,13 +31,14 @@ function Publish-Result {
 function New-EngineeringMarkerText {
     param(
         [Parameter(Mandatory)][string]$Repository,
+        [Parameter(Mandatory)][ValidateSet('exclusive', 'coexist')][string]$WorkflowMode,
         [Parameter(Mandatory)][string]$Profile,
         [Parameter(Mandatory)][string]$AutomationRef,
         [Parameter(Mandatory)][string]$VerificationAdapter,
-        [Parameter(Mandatory)][string]$PackagingAdapter,
+        [AllowNull()][string]$PackagingAdapter,
         [Parameter(Mandatory)][System.Collections.IDictionary]$DesiredManagedFiles
     )
-    $managedFiles = foreach ($inventoryEntry in $script:EngineeringManagedInventory) {
+    $managedFiles = foreach ($inventoryEntry in @(Get-EngineeringManagedInventory -WorkflowMode $WorkflowMode)) {
         $relative = [string]$inventoryEntry.Path
         if ([string]$inventoryEntry.HashMode -ne 'text-lf') { throw 'MANAGED_HASH_MODE_UNSUPPORTED' }
         [ordered]@{
@@ -47,12 +49,19 @@ function New-EngineeringMarkerText {
         }
     }
     $verificationPath = Resolve-EngineeringRelativeFile -Repository $Repository -RelativePath $VerificationAdapter -MustExist
-    $packagingPath = Resolve-EngineeringRelativeFile -Repository $Repository -RelativePath $PackagingAdapter -MustExist
     $verificationHash = Get-EngineeringFileHashRecord -Path $verificationPath -HashMode 'text-lf'
-    $packagingHash = Get-EngineeringFileHashRecord -Path $packagingPath -HashMode 'text-lf'
+    $projectFiles = @(
+        [ordered]@{ role = 'verification'; path = $VerificationAdapter; hashMode = $verificationHash.HashMode; sha256 = $verificationHash.Sha256 }
+    )
+    if ($WorkflowMode -eq 'exclusive') {
+        $packagingPath = Resolve-EngineeringRelativeFile -Repository $Repository -RelativePath $PackagingAdapter -MustExist
+        $packagingHash = Get-EngineeringFileHashRecord -Path $packagingPath -HashMode 'text-lf'
+        $projectFiles += [ordered]@{ role = 'packaging'; path = $PackagingAdapter; hashMode = $packagingHash.HashMode; sha256 = $packagingHash.Sha256 }
+    }
     $marker = [ordered]@{
         schemaVersion = 1
         toolingVersion = $script:EngineeringToolingVersion
+        workflowMode = $WorkflowMode
         profile = $Profile
         runner = $script:EngineeringProfileRunners[$Profile]
         automationRef = $AutomationRef
@@ -60,10 +69,7 @@ function New-EngineeringMarkerText {
         packagingAdapter = $PackagingAdapter
         artifactRoot = '.engineering/artifacts'
         managedFiles = @($managedFiles)
-        projectFiles = @(
-            [ordered]@{ role = 'verification'; path = $VerificationAdapter; hashMode = $verificationHash.HashMode; sha256 = $verificationHash.Sha256 },
-            [ordered]@{ role = 'packaging'; path = $PackagingAdapter; hashMode = $packagingHash.HashMode; sha256 = $packagingHash.Sha256 }
-        )
+        projectFiles = @($projectFiles)
     }
     return ($marker | ConvertTo-Json -Depth 12) + "`n"
 }
@@ -140,10 +146,11 @@ function Invoke-EngineeringManagedUpdate {
     param(
         [Parameter(Mandatory)][string]$Repository,
         [Parameter(Mandatory)][object[]]$Plans,
+        [Parameter(Mandatory)][ValidateSet('exclusive', 'coexist')][string]$WorkflowMode,
         [Parameter(Mandatory)][string]$Profile,
         [Parameter(Mandatory)][string]$AutomationRef,
         [Parameter(Mandatory)][string]$VerificationAdapter,
-        [Parameter(Mandatory)][string]$PackagingAdapter
+        [AllowNull()][string]$PackagingAdapter
     )
     $applied = [Collections.Generic.List[object]]::new()
     try {
@@ -158,10 +165,11 @@ function Invoke-EngineeringManagedUpdate {
         }
         $readback = Get-EngineeringEnrollmentResult -Repository $Repository
         if ($readback.State -ne 'CURRENT' -or
+            [string]$readback.Marker.workflowMode -cne $WorkflowMode -or
             [string]$readback.Marker.profile -cne $Profile -or
             [string]$readback.Marker.automationRef -cne $AutomationRef -or
             [string]$readback.Marker.verificationAdapter -cne $VerificationAdapter -or
-            [string]$readback.Marker.packagingAdapter -cne $PackagingAdapter) {
+            [string]$readback.Marker.packagingAdapter -cne [string]$PackagingAdapter) {
             throw 'MANAGED_UPDATE_READBACK_FAILED'
         }
     }
@@ -190,32 +198,44 @@ function Invoke-EngineeringManagedUpdate {
 
 try {
     $repository = Resolve-EngineeringRepository -TargetPath $TargetPath
+    $canonicalWorkflowMode = $WorkflowMode.ToLowerInvariant()
     $canonicalProfile = $Profile.ToLowerInvariant()
     $canonicalVerificationAdapter = ConvertTo-EngineeringCanonicalRelativePath -RelativePath $VerificationAdapter
-    $canonicalPackagingAdapter = ConvertTo-EngineeringCanonicalRelativePath -RelativePath $PackagingAdapter
+    $canonicalPackagingAdapter = $null
+    if ($canonicalWorkflowMode -eq 'exclusive') {
+        $canonicalPackagingAdapter = ConvertTo-EngineeringCanonicalRelativePath -RelativePath $PackagingAdapter
+    }
     $verificationPath = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $canonicalVerificationAdapter -MustExist
-    $packagingPath = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $canonicalPackagingAdapter -MustExist
-    if ([IO.Path]::GetExtension($verificationPath) -ne '.ps1' -or [IO.Path]::GetExtension($packagingPath) -ne '.ps1') { throw 'ADAPTER_EXTENSION_UNSUPPORTED' }
-    if ($canonicalVerificationAdapter -eq $canonicalPackagingAdapter) { throw 'ADAPTER_PATHS_MUST_DIFFER' }
+    if ([IO.Path]::GetExtension($verificationPath) -ne '.ps1') { throw 'ADAPTER_EXTENSION_UNSUPPORTED' }
+    if ($canonicalWorkflowMode -eq 'exclusive') {
+        $packagingPath = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $canonicalPackagingAdapter -MustExist
+        if ([IO.Path]::GetExtension($packagingPath) -ne '.ps1') { throw 'ADAPTER_EXTENSION_UNSUPPORTED' }
+        if ($canonicalVerificationAdapter -eq $canonicalPackagingAdapter) { throw 'ADAPTER_PATHS_MUST_DIFFER' }
+    }
 
-    $desired = Get-EngineeringDesiredManagedFiles -Profile $canonicalProfile -AutomationRef $AutomationRef
+    $desired = Get-EngineeringDesiredManagedFiles -Profile $canonicalProfile -AutomationRef $AutomationRef -WorkflowMode $canonicalWorkflowMode
 
     $enrollment = Get-EngineeringEnrollmentResult -Repository $repository
     if ($enrollment.State -eq 'CURRENT') {
         $marker = $enrollment.Marker
-        if ([string]$marker.profile -ceq $canonicalProfile -and
+        $markerWorkflowMode = if (@($marker.PSObject.Properties.Name) -contains 'workflowMode') { [string]$marker.workflowMode } else { 'exclusive' }
+        if ($markerWorkflowMode -cne $canonicalWorkflowMode) {
+            Publish-Result -State 'UNSUPPORTED' -Reason 'WORKFLOW_MODE_CHANGE_NOT_SUPPORTED' -ExitCode 4
+        }
+        if ($markerWorkflowMode -ceq $canonicalWorkflowMode -and
+            [string]$marker.profile -ceq $canonicalProfile -and
             [string]$marker.automationRef -ceq $AutomationRef -and
             [string]$marker.verificationAdapter -ceq $canonicalVerificationAdapter -and
-            [string]$marker.packagingAdapter -ceq $canonicalPackagingAdapter) {
+            [string]$marker.packagingAdapter -ceq [string]$canonicalPackagingAdapter) {
             Publish-Result -State 'ENROLLMENT_CURRENT' -Reason 'ZERO_DIFF'
         }
-        $markerText = New-EngineeringMarkerText -Repository $repository -Profile $canonicalProfile -AutomationRef $AutomationRef -VerificationAdapter $canonicalVerificationAdapter -PackagingAdapter $canonicalPackagingAdapter -DesiredManagedFiles $desired
+        $markerText = New-EngineeringMarkerText -Repository $repository -WorkflowMode $canonicalWorkflowMode -Profile $canonicalProfile -AutomationRef $AutomationRef -VerificationAdapter $canonicalVerificationAdapter -PackagingAdapter $canonicalPackagingAdapter -DesiredManagedFiles $desired
         $updatePlan = @(New-EngineeringManagedUpdatePlan -Repository $repository -DesiredManagedFiles $desired -MarkerText $markerText)
         $updateFiles = @($updatePlan | ForEach-Object RelativePath)
         if (-not $Apply -or -not $AuthorizeExisting) {
             Publish-Result -State 'REPAIR_PREVIEW' -Reason 'REQUESTED_CONFIGURATION_MISMATCH' -Files $updateFiles
         }
-        Invoke-EngineeringManagedUpdate -Repository $repository -Plans $updatePlan -Profile $canonicalProfile -AutomationRef $AutomationRef -VerificationAdapter $canonicalVerificationAdapter -PackagingAdapter $canonicalPackagingAdapter
+        Invoke-EngineeringManagedUpdate -Repository $repository -Plans $updatePlan -WorkflowMode $canonicalWorkflowMode -Profile $canonicalProfile -AutomationRef $AutomationRef -VerificationAdapter $canonicalVerificationAdapter -PackagingAdapter $canonicalPackagingAdapter
         Publish-Result -State 'APPLIED' -Reason 'EXISTING_BASELINE_UPDATED' -Files $updateFiles
     }
     if ($enrollment.State -eq 'STALE' -or $enrollment.State -eq 'UNSUPPORTED') {
@@ -247,7 +267,7 @@ try {
             Write-EngineeringFileAtomic -Repository $repository -RelativePath ([string]$entry.Key) -Content ([string]$entry.Value) -CreatedFiles $createdFiles -CreatedDirectories $createdDirectories
         }
 
-        $markerText = New-EngineeringMarkerText -Repository $repository -Profile $canonicalProfile -AutomationRef $AutomationRef -VerificationAdapter $canonicalVerificationAdapter -PackagingAdapter $canonicalPackagingAdapter -DesiredManagedFiles $desired
+        $markerText = New-EngineeringMarkerText -Repository $repository -WorkflowMode $canonicalWorkflowMode -Profile $canonicalProfile -AutomationRef $AutomationRef -VerificationAdapter $canonicalVerificationAdapter -PackagingAdapter $canonicalPackagingAdapter -DesiredManagedFiles $desired
         Write-EngineeringFileAtomic -Repository $repository -RelativePath '.engineering/pipeline.json' -Content $markerText -CreatedFiles $createdFiles -CreatedDirectories $createdDirectories
         Publish-Result -State 'APPLIED' -Reason 'LOCAL_BASELINE_ENROLLED' -Files @($desired.Keys + '.engineering/pipeline.json')
     }

@@ -9,6 +9,7 @@ $ciWorkflow = Join-Path $repoRoot '.github/workflows/reusable-ci.yml'
 $releaseWorkflow = Join-Path $repoRoot '.github/workflows/reusable-release.yml'
 $ciTemplate = Join-Path $repoRoot 'templates/project/.github/workflows/ci.yml'
 $releaseTemplate = Join-Path $repoRoot 'templates/project/.github/workflows/release.yml'
+$coexistTemplate = Join-Path $repoRoot 'templates/project/.github/workflows/engineering-verify.yml'
 $script:Passed = 0
 $script:Failed = 0
 
@@ -237,6 +238,19 @@ Invoke-Test 'caller templates pin and pass one automation ref' {
     }
 }
 
+Invoke-Test 'coexist caller is namespaced read-only verification without release authority' {
+    $text = Get-RequiredText $coexistTemplate
+    Assert-Match $text '(?m)^name:\s+Engineering Verify\s*$' 'coexist workflow name is not distinct'
+    Assert-Match $text '(?ms)^permissions:\s*\r?\n\s+contents:\s+read\s*$' 'coexist permissions are not read-only'
+    Assert-Match $text '(?ms)^concurrency:\s*\r?\n\s+group:\s+engineering-verify-\$\{\{\s*github\.ref\s*\}\}\s*\r?\n\s+cancel-in-progress:\s+true\s*$' 'coexist concurrency namespace is unsafe'
+    Assert-Match $text 'uses:\s+hoanganh132/engineering-automation/\.github/workflows/reusable-ci\.yml@__AUTOMATION_REF__' 'coexist caller does not pin reusable CI'
+    Assert-Match $text '(?m)^\s+automation_ref:\s+__AUTOMATION_REF__\s*$' 'coexist caller does not pass its automation pin'
+    Assert-NotMatch $text '(?i)workflow_dispatch|secrets\.|contents:\s+write|reusable-release|deploy|publish' 'coexist caller exposes release deployment or secret authority'
+    $placeholders = [regex]::Matches($text, '__[A-Z0-9_]+__') | ForEach-Object Value
+    Assert-Equal @($placeholders).Count 2 'coexist caller has an unexpected placeholder count'
+    Assert-True (@($placeholders | Where-Object { $_ -ne '__AUTOMATION_REF__' }).Count -eq 0) 'coexist caller contains an unsupported placeholder'
+}
+
 Invoke-Test 'post-validator gates execute fail-closed for output injection' {
     $ci = Get-StepScript (Get-RequiredText $ciWorkflow) 'Enforce validated output allowlist'
     $validCi = Invoke-WorkflowStepScript $ci @{
@@ -281,7 +295,7 @@ Invoke-Test 'workflow files are actionlint-clean when actionlint is available' {
         Write-Output 'SKIP actionlint unavailable; structural contract checks remain active'
         return
     }
-    $output = @(& $actionlint $ciWorkflow $releaseWorkflow $ciTemplate $releaseTemplate 2>&1)
+    $output = @(& $actionlint $ciWorkflow $releaseWorkflow $ciTemplate $releaseTemplate $coexistTemplate 2>&1)
     Assert-Equal $LASTEXITCODE 0 (($output -join "`n").Trim())
 }
 
