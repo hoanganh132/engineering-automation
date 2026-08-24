@@ -45,7 +45,6 @@ try {
             schemaVersion = 1
             state = $state
             reason = $reason
-            repository = $repository
             mutationAuthorized = $false
         }
     }
@@ -53,7 +52,7 @@ try {
     exit 0
 }
 catch {
-    $result = [ordered]@{ schemaVersion = 1; state = 'UNSUPPORTED'; reason = ($_.Exception.Message -split "`r?`n")[0]; mutationAuthorized = $false }
+    $result = [ordered]@{ schemaVersion = 1; state = 'UNSUPPORTED'; reason = (ConvertTo-EngineeringPublicReason -Message $_.Exception.Message); mutationAuthorized = $false }
     if ($Json) { Write-EngineeringJson $result } else { $result }
     exit 4
 }

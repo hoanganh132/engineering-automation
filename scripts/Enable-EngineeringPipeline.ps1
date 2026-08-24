@@ -29,18 +29,37 @@ function Publish-Result {
 
 try {
     $repository = Resolve-EngineeringRepository -TargetPath $TargetPath
-    $verificationPath = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $VerificationAdapter -MustExist
-    $packagingPath = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $PackagingAdapter -MustExist
+    $canonicalProfile = $Profile.ToLowerInvariant()
+    $canonicalVerificationAdapter = ConvertTo-EngineeringCanonicalRelativePath -RelativePath $VerificationAdapter
+    $canonicalPackagingAdapter = ConvertTo-EngineeringCanonicalRelativePath -RelativePath $PackagingAdapter
+    $verificationPath = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $canonicalVerificationAdapter -MustExist
+    $packagingPath = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $canonicalPackagingAdapter -MustExist
     if ([IO.Path]::GetExtension($verificationPath) -ne '.ps1' -or [IO.Path]::GetExtension($packagingPath) -ne '.ps1') { throw 'ADAPTER_EXTENSION_UNSUPPORTED' }
+    if ($canonicalVerificationAdapter -eq $canonicalPackagingAdapter) { throw 'ADAPTER_PATHS_MUST_DIFFER' }
+
+    $desired = Get-EngineeringDesiredManagedFiles -Profile $canonicalProfile -AutomationRef $AutomationRef
 
     $enrollment = Get-EngineeringEnrollmentResult -Repository $repository
-    if ($enrollment.State -eq 'CURRENT') { Publish-Result -State 'ENROLLMENT_CURRENT' -Reason 'ZERO_DIFF' }
+    if ($enrollment.State -eq 'CURRENT') {
+        $marker = $enrollment.Marker
+        if ([string]$marker.profile -ceq $canonicalProfile -and
+            [string]$marker.automationRef -ceq $AutomationRef -and
+            [string]$marker.verificationAdapter -ceq $canonicalVerificationAdapter -and
+            [string]$marker.packagingAdapter -ceq $canonicalPackagingAdapter) {
+            Publish-Result -State 'ENROLLMENT_CURRENT' -Reason 'ZERO_DIFF'
+        }
+        Publish-Result -State 'REPAIR_PREVIEW' -Reason 'REQUESTED_CONFIGURATION_MISMATCH'
+    }
     if ($enrollment.State -eq 'STALE' -or $enrollment.State -eq 'UNSUPPORTED') {
         Publish-Result -State 'REPAIR_PREVIEW' -Reason $enrollment.Reason
     }
 
-    $desired = Get-EngineeringDesiredManagedFiles -Profile $Profile -AutomationRef $AutomationRef
-    $conflicts = @($desired.Keys | Where-Object { Test-Path -LiteralPath (Join-Path $repository $_) })
+    $conflicts = @(
+        foreach ($relative in $desired.Keys) {
+            $candidate = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath ([string]$relative)
+            if (Test-Path -LiteralPath $candidate) { [string]$relative }
+        }
+    )
     if ($conflicts.Count -gt 0) {
         Publish-Result -State 'CONFLICT' -Reason 'UNMANAGED_PIPELINE_FILES_PRESENT' -Files $conflicts -ExitCode 2
     }
@@ -53,48 +72,52 @@ try {
         Publish-Result -State $previewState -Reason $reason -Files @($desired.Keys + '.engineering/pipeline.json')
     }
 
-    $created = [Collections.Generic.List[string]]::new()
+    $createdFiles = [Collections.Generic.List[string]]::new()
+    $createdDirectories = [Collections.Generic.List[string]]::new()
     try {
         foreach ($entry in $desired.GetEnumerator()) {
-            $target = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath ([string]$entry.Key)
-            Write-EngineeringFileAtomic -Path $target -Content ([string]$entry.Value)
-            $created.Add($target)
+            Write-EngineeringFileAtomic -Repository $repository -RelativePath ([string]$entry.Key) -Content ([string]$entry.Value) -CreatedFiles $createdFiles -CreatedDirectories $createdDirectories
         }
 
-        $managedFiles = foreach ($relative in $desired.Keys) {
-            $path = Join-Path $repository $relative
-            [ordered]@{ path = [string]$relative; sha256 = Get-EngineeringSha256 $path }
+        $managedFiles = foreach ($inventoryEntry in $script:EngineeringManagedInventory) {
+            $relative = [string]$inventoryEntry.Path
+            $path = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $relative -MustExist
+            $hash = Get-EngineeringFileHashRecord -Path $path -HashMode ([string]$inventoryEntry.HashMode)
+            [ordered]@{
+                role = [string]$inventoryEntry.Role
+                path = $relative
+                hashMode = $hash.HashMode
+                sha256 = $hash.Sha256
+            }
         }
+        $verificationHash = Get-EngineeringFileHashRecord -Path $verificationPath -HashMode 'text-lf'
+        $packagingHash = Get-EngineeringFileHashRecord -Path $packagingPath -HashMode 'text-lf'
         $projectFiles = @(
-            [ordered]@{ role = 'verification'; path = $VerificationAdapter.Replace('\', '/'); sha256 = Get-EngineeringSha256 $verificationPath },
-            [ordered]@{ role = 'packaging'; path = $PackagingAdapter.Replace('\', '/'); sha256 = Get-EngineeringSha256 $packagingPath }
+            [ordered]@{ role = 'verification'; path = $canonicalVerificationAdapter; hashMode = $verificationHash.HashMode; sha256 = $verificationHash.Sha256 },
+            [ordered]@{ role = 'packaging'; path = $canonicalPackagingAdapter; hashMode = $packagingHash.HashMode; sha256 = $packagingHash.Sha256 }
         )
         $marker = [ordered]@{
             schemaVersion = 1
             toolingVersion = $script:EngineeringToolingVersion
-            profile = $Profile
-            runner = $script:EngineeringProfileRunners[$Profile]
+            profile = $canonicalProfile
+            runner = $script:EngineeringProfileRunners[$canonicalProfile]
             automationRef = $AutomationRef
-            verificationAdapter = $VerificationAdapter.Replace('\', '/')
-            packagingAdapter = $PackagingAdapter.Replace('\', '/')
+            verificationAdapter = $canonicalVerificationAdapter
+            packagingAdapter = $canonicalPackagingAdapter
             artifactRoot = '.engineering/artifacts'
             managedFiles = @($managedFiles)
             projectFiles = @($projectFiles)
         }
-        $markerPath = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath '.engineering/pipeline.json'
         $markerText = ($marker | ConvertTo-Json -Depth 12) + "`n"
-        Write-EngineeringFileAtomic -Path $markerPath -Content $markerText
-        $created.Add($markerPath)
+        Write-EngineeringFileAtomic -Repository $repository -RelativePath '.engineering/pipeline.json' -Content $markerText -CreatedFiles $createdFiles -CreatedDirectories $createdDirectories
         Publish-Result -State 'APPLIED' -Reason 'LOCAL_BASELINE_ENROLLED' -Files @($desired.Keys + '.engineering/pipeline.json')
     }
     catch {
-        foreach ($path in @($created) | Sort-Object Length -Descending) {
-            if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
-        }
+        Undo-EngineeringCreatedPaths -Repository $repository -CreatedFiles $createdFiles -CreatedDirectories $createdDirectories
         throw
     }
 }
 catch {
-    $reason = ($_.Exception.Message -split "`r?`n")[0]
+    $reason = ConvertTo-EngineeringPublicReason -Message $_.Exception.Message
     Publish-Result -State 'UNSUPPORTED' -Reason $reason -ExitCode 4
 }

@@ -8,10 +8,12 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $stateScript = Join-Path $repoRoot 'scripts/Get-EngineeringBootstrapState.ps1'
 $enableScript = Join-Path $repoRoot 'scripts/Enable-EngineeringPipeline.ps1'
 $testScript = Join-Path $repoRoot 'scripts/Test-EngineeringEnrollment.ps1'
+$commonScript = Join-Path $repoRoot 'scripts/EngineeringAutomation.Common.ps1'
 $automationRef = '1111111111111111111111111111111111111111'
 $script:Passed = 0
 $script:Failed = 0
 $script:TempRoots = [Collections.Generic.List[string]]::new()
+$script:TestReparsePoints = [Collections.Generic.List[string]]::new()
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -68,11 +70,27 @@ function Add-TestAdapters {
     [IO.File]::WriteAllText($package, "Write-Output 'package fixture'`n", [Text.UTF8Encoding]::new($false))
 }
 
+function Add-TestAlternateAdapters {
+    param([string]$Repository)
+    $adapterRoot = Join-Path $Repository '.engineering/ci'
+    [IO.File]::WriteAllText((Join-Path $adapterRoot 'verify-alt.ps1'), "Write-Output 'alternate verify fixture'`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((Join-Path $adapterRoot 'package-alt.ps1'), "Write-Output 'alternate package fixture'`n", [Text.UTF8Encoding]::new($false))
+}
+
 function Get-TreeFingerprint {
     param([string]$Root)
-    $rows = foreach ($file in Get-ChildItem -LiteralPath $Root -Recurse -Force -File | Where-Object { $_.FullName -notlike "$(Join-Path $Root '.git')*" }) {
-        $relative = [IO.Path]::GetRelativePath($Root, $file.FullName).Replace('\', '/')
-        "$relative|$((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
+    $rows = foreach ($item in Get-ChildItem -LiteralPath $Root -Recurse -Force) {
+        $relative = [IO.Path]::GetRelativePath($Root, $item.FullName).Replace('\', '/')
+        if ($relative -eq '.git' -or $relative.StartsWith('.git/', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            "L|$relative"
+        }
+        elseif ($item.PSIsContainer) {
+            "D|$relative"
+        }
+        else {
+            "F|$relative|$((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
+        }
     }
     return (@($rows | Sort-Object) -join "`n")
 }
@@ -144,6 +162,141 @@ try {
         Assert-Equal (Get-EnrollmentSnapshot $repo) $beforeSecond 'second Apply changed hashes or mtimes'
     }
 
+    Invoke-Test 'profile casing is canonicalized before enrollment' {
+        $repo = New-TestRepository
+        Add-TestAdapters $repo
+        $apply = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'Node', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeNew', '-Json')
+        Assert-Equal $apply.ExitCode 0 $apply.Raw
+        $marker = Get-Content -LiteralPath (Join-Path $repo '.engineering/pipeline.json') -Raw | ConvertFrom-Json
+        Assert-True ([string]$marker.profile -ceq 'node') 'marker persisted non-canonical profile casing'
+        Assert-Equal $marker.runner 'ubuntu-latest' 'profile casing selected the wrong runner'
+        $second = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'node', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeNew', '-Json')
+        Assert-Equal $second.ExitCode 0 $second.Raw
+        Assert-Equal $second.Json.state 'ENROLLMENT_CURRENT' 'canonical profile repeat was not zero-diff'
+    }
+
+    Invoke-Test 'CURRENT enrollment does not ignore requested profile adapters or automation ref' {
+        $repo = New-TestRepository
+        Add-TestAdapters $repo
+        Add-TestAlternateAdapters $repo
+        $first = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeNew', '-Json')
+        Assert-Equal $first.ExitCode 0 $first.Raw
+        $before = Get-TreeFingerprint $repo
+        $cases = @(
+            @('-Profile', 'node', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef),
+            @('-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify-alt.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef),
+            @('-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package-alt.ps1', '-AutomationRef', $automationRef),
+            @('-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', '2222222222222222222222222222222222222222')
+        )
+        foreach ($case in $cases) {
+            $arguments = @('-TargetPath', $repo) + $case + @('-Apply', '-AuthorizeNew', '-Json')
+            $result = Invoke-AutomationScript $enableScript $arguments
+            Assert-Equal $result.ExitCode 0 $result.Raw
+            Assert-Equal $result.Json.state 'REPAIR_PREVIEW' 'requested configuration mismatch was ignored'
+            Assert-Equal $result.Json.reason 'REQUESTED_CONFIGURATION_MISMATCH' 'wrong mismatch reason'
+            Assert-Equal (Get-TreeFingerprint $repo) $before 'configuration mismatch mutated the repository'
+        }
+    }
+
+    Invoke-Test 'CURRENT requires canonical managed inventory and project roles' {
+        $mutations = @(
+            @{ Name = 'missing project inventory'; Reason = 'PROJECT_INVENTORY_MISMATCH'; Apply = { param($marker) $marker.projectFiles = @() } },
+            @{ Name = 'duplicate managed inventory'; Reason = 'MANAGED_INVENTORY_MISMATCH'; Apply = { param($marker) $marker.managedFiles = @($marker.managedFiles[0], $marker.managedFiles[0], $marker.managedFiles[2]) } },
+            @{ Name = 'duplicate project role'; Reason = 'PROJECT_INVENTORY_MISMATCH'; Apply = { param($marker) $marker.projectFiles[1].role = 'verification' } },
+            @{ Name = 'adapter field disagrees with role inventory'; Reason = 'PROJECT_INVENTORY_MISMATCH'; Apply = { param($marker) $marker.verificationAdapter = '.engineering/ci/package.ps1' } }
+        )
+        foreach ($mutation in $mutations) {
+            $repo = New-TestRepository
+            Add-TestAdapters $repo
+            $apply = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeNew', '-Json')
+            Assert-Equal $apply.ExitCode 0 $apply.Raw
+            $markerPath = Join-Path $repo '.engineering/pipeline.json'
+            $marker = Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json
+            & $mutation.Apply $marker
+            [IO.File]::WriteAllText($markerPath, (($marker | ConvertTo-Json -Depth 12) + "`n"), [Text.UTF8Encoding]::new($false))
+            $result = Invoke-AutomationScript $testScript @('-TargetPath', $repo, '-Json')
+            Assert-Equal $result.ExitCode 3 "$($mutation.Name): $($result.Raw)"
+            Assert-Equal $result.Json.state 'STALE' "$($mutation.Name): wrong state"
+            Assert-Equal $result.Json.reason $mutation.Reason "$($mutation.Name): wrong reason"
+        }
+    }
+
+    Invoke-Test 'marker records canonical inventory roles and hash modes' {
+        $repo = New-TestRepository
+        Add-TestAdapters $repo
+        $apply = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeNew', '-Json')
+        Assert-Equal $apply.ExitCode 0 $apply.Raw
+        $marker = Get-Content -LiteralPath (Join-Path $repo '.engineering/pipeline.json') -Raw | ConvertFrom-Json
+        $managedRoles = @($marker.managedFiles | ForEach-Object { "$($_.role)|$($_.path)|$($_.hashMode)" })
+        Assert-Equal ($managedRoles -join "`n") (@(
+            'ci-workflow|.github/workflows/ci.yml|text-lf',
+            'release-workflow|.github/workflows/release.yml|text-lf',
+            'dependency-updates|.github/dependabot.yml|text-lf'
+        ) -join "`n") 'managed inventory is not canonical'
+        $projectRoles = @($marker.projectFiles | ForEach-Object { "$($_.role)|$($_.path)|$($_.hashMode)" })
+        Assert-Equal ($projectRoles -join "`n") (@(
+            'verification|.engineering/ci/verify.ps1|text-lf',
+            'packaging|.engineering/ci/package.ps1|text-lf'
+        ) -join "`n") 'project role inventory is not canonical'
+    }
+
+    Invoke-Test 'text-lf hashes remain current after CRLF checkout conversion' {
+        $repo = New-TestRepository
+        Add-TestAdapters $repo
+        $apply = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeNew', '-Json')
+        Assert-Equal $apply.ExitCode 0 $apply.Raw
+        foreach ($relative in @('.github/workflows/ci.yml', '.engineering/ci/verify.ps1')) {
+            $path = Join-Path $repo $relative
+            $canonical = [IO.File]::ReadAllText($path).Replace("`r`n", "`n").Replace("`r", "`n")
+            [IO.File]::WriteAllText($path, $canonical.Replace("`n", "`r`n"), [Text.UTF8Encoding]::new($false))
+        }
+        $result = Invoke-AutomationScript $testScript @('-TargetPath', $repo, '-Json')
+        Assert-Equal $result.ExitCode 0 $result.Raw
+        Assert-Equal $result.Json.state 'CURRENT' 'line-ending conversion made enrollment stale'
+    }
+
+    Invoke-Test 'text-lf hashing accepts empty adapter files' {
+        $repo = New-TestRepository
+        Add-TestAdapters $repo
+        [IO.File]::WriteAllText((Join-Path $repo '.engineering/ci/verify.ps1'), '', [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $repo '.engineering/ci/package.ps1'), '', [Text.UTF8Encoding]::new($false))
+        $apply = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeNew', '-Json')
+        Assert-Equal $apply.ExitCode 0 $apply.Raw
+        $result = Invoke-AutomationScript $testScript @('-TargetPath', $repo, '-Json')
+        Assert-Equal $result.ExitCode 0 $result.Raw
+        Assert-Equal $result.Json.state 'CURRENT' 'empty text adapters could not be validated'
+    }
+
+    Invoke-Test 'canonical relative paths reject control and non-allowlisted characters' {
+        . $commonScript
+        $invalidPaths = @(
+            ".engineering/ci/verify`nINJECT=1.ps1",
+            ".engineering/ci/verify`t.ps1",
+            '.engineering/ci/verify script.ps1',
+            '.engineering/ci/xác-minh.ps1'
+        )
+        foreach ($path in $invalidPaths) {
+            $reason = $null
+            try { $null = ConvertTo-EngineeringCanonicalRelativePath -RelativePath $path }
+            catch { $reason = ($_.Exception.Message -split "`r?`n")[0] }
+            Assert-Equal $reason 'PATH_CHARACTER_REJECTED' 'unsafe relative path character was accepted'
+        }
+        Assert-Equal (ConvertTo-EngineeringCanonicalRelativePath -RelativePath '.engineering\ci\verify.ps1') '.engineering/ci/verify.ps1' 'valid ASCII path did not canonicalize'
+    }
+
+    Invoke-Test 'binary hash mode preserves raw bytes without text normalization' {
+        . $commonScript
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('engineering-automation-binary-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $root | Out-Null
+        $script:TempRoots.Add($root)
+        $path = Join-Path $root 'fixture.bin'
+        [IO.File]::WriteAllBytes($path, [byte[]]@(0, 13, 10, 255, 13, 1, 10))
+        $expected = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        $record = Get-EngineeringFileHashRecord -Path $path -HashMode 'binary'
+        Assert-Equal $record.HashMode 'binary' 'binary policy was not recorded'
+        Assert-Equal $record.Sha256 $expected 'binary bytes were normalized before hashing'
+    }
+
     Invoke-Test 'existing repository without authority remains preview-only' {
         $repo = New-TestRepository -WithHead
         Add-TestAdapters $repo
@@ -167,6 +320,110 @@ try {
         Assert-Equal (Get-TreeFingerprint $repo) $before 'conflict path changed files'
     }
 
+    Invoke-Test 'junction in managed path fails closed without escape writes' {
+        $repo = New-TestRepository
+        Add-TestAdapters $repo
+        $outside = Join-Path ([IO.Path]::GetTempPath()) ('engineering-automation-outside-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $outside | Out-Null
+        $script:TempRoots.Add($outside)
+        $junction = Join-Path $repo '.github'
+        New-Item -ItemType Junction -Path $junction -Target $outside | Out-Null
+        $script:TestReparsePoints.Add($junction)
+        $beforeRepo = Get-TreeFingerprint $repo
+        $beforeOutside = Get-TreeFingerprint $outside
+        $result = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeNew', '-Json')
+        Assert-Equal $result.ExitCode 4 $result.Raw
+        Assert-Equal $result.Json.state 'UNSUPPORTED' 'junction was not rejected'
+        Assert-Equal $result.Json.reason 'REPARSE_POINT_REJECTED' 'wrong junction rejection reason'
+        Assert-Equal (Get-TreeFingerprint $repo) $beforeRepo 'junction rejection changed repository structure'
+        Assert-Equal (Get-TreeFingerprint $outside) $beforeOutside 'managed write escaped through junction'
+    }
+
+    Invoke-Test 'atomic writer revalidates a stale path before writing' {
+        . $commonScript
+        $repo = New-TestRepository
+        $outside = Join-Path ([IO.Path]::GetTempPath()) ('engineering-automation-race-outside-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $outside | Out-Null
+        $script:TempRoots.Add($outside)
+        $workflowRoot = Join-Path $repo '.github/workflows'
+        New-Item -ItemType Directory -Path $workflowRoot -Force | Out-Null
+        $null = Resolve-EngineeringRelativeFile -Repository $repo -RelativePath '.github/workflows/ci.yml'
+        [IO.Directory]::Delete($workflowRoot)
+        New-Item -ItemType Junction -Path $workflowRoot -Target $outside | Out-Null
+        $script:TestReparsePoints.Add($workflowRoot)
+        $beforeOutside = Get-TreeFingerprint $outside
+        $createdFiles = [Collections.Generic.List[string]]::new()
+        $createdDirectories = [Collections.Generic.List[string]]::new()
+        $reason = $null
+        try {
+            Write-EngineeringFileAtomic -Repository $repo -RelativePath '.github/workflows/ci.yml' -Content "name: blocked`n" -CreatedFiles $createdFiles -CreatedDirectories $createdDirectories
+        }
+        catch {
+            $reason = ($_.Exception.Message -split "`r?`n")[0]
+        }
+        Assert-Equal $reason 'REPARSE_POINT_REJECTED' 'atomic writer trusted a stale resolved path'
+        Assert-Equal (Get-TreeFingerprint $outside) $beforeOutside 'atomic write escaped after path replacement'
+        Assert-Equal $createdFiles.Count 0 'rejected atomic write recorded a file'
+    }
+
+    Invoke-Test 'pending cleanup refuses a reparse escape' {
+        . $commonScript
+        $repo = New-TestRepository
+        $outside = Join-Path ([IO.Path]::GetTempPath()) ('engineering-automation-cleanup-outside-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $outside | Out-Null
+        $script:TempRoots.Add($outside)
+        $workflowRoot = Join-Path $repo '.github/workflows'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $workflowRoot) -Force | Out-Null
+        New-Item -ItemType Junction -Path $workflowRoot -Target $outside | Out-Null
+        $script:TestReparsePoints.Add($workflowRoot)
+        $outsidePending = Join-Path $outside '.engineering-pending-fixed'
+        [IO.File]::WriteAllText($outsidePending, 'outside', [Text.UTF8Encoding]::new($false))
+        $logicalPending = Join-Path $workflowRoot '.engineering-pending-fixed'
+        Remove-EngineeringPendingFileSafely -Repository $repo -Path $logicalPending
+        Assert-True (Test-Path -LiteralPath $outsidePending -PathType Leaf) 'pending cleanup deleted through a reparse point'
+        Assert-Equal ([IO.File]::ReadAllText($outsidePending)) 'outside' 'pending cleanup modified an outside file'
+    }
+
+    Invoke-Test 'rollback removes tracked files and newly created empty directories' {
+        . $commonScript
+        $repo = New-TestRepository
+        Add-TestAdapters $repo
+        $before = Get-TreeFingerprint $repo
+        $createdFiles = [Collections.Generic.List[string]]::new()
+        $createdDirectories = [Collections.Generic.List[string]]::new()
+        Write-EngineeringFileAtomic -Repository $repo -RelativePath '.github/workflows/ci.yml' -Content "name: temporary`n" -CreatedFiles $createdFiles -CreatedDirectories $createdDirectories
+        Assert-True ($createdFiles.Count -gt 0 -and $createdDirectories.Count -gt 0) 'test setup did not create rollback targets'
+        Undo-EngineeringCreatedPaths -Repository $repo -CreatedFiles $createdFiles -CreatedDirectories $createdDirectories
+        Assert-Equal (Get-TreeFingerprint $repo) $before 'rollback did not restore the exact file and directory tree'
+    }
+
+    Invoke-Test 'rollback reports incomplete cleanup instead of swallowing it' {
+        . $commonScript
+        $repo = New-TestRepository
+        $createdDirectory = Join-Path $repo '.github'
+        New-Item -ItemType Directory -Path $createdDirectory | Out-Null
+        [IO.File]::WriteAllText((Join-Path $createdDirectory 'concurrent.txt'), 'preserve', [Text.UTF8Encoding]::new($false))
+        $createdFiles = [Collections.Generic.List[string]]::new()
+        $createdDirectories = [Collections.Generic.List[string]]::new()
+        $createdDirectories.Add($createdDirectory)
+        $reason = $null
+        try { Undo-EngineeringCreatedPaths -Repository $repo -CreatedFiles $createdFiles -CreatedDirectories $createdDirectories }
+        catch { $reason = ($_.Exception.Message -split "`r?`n")[0] }
+        Assert-Equal $reason 'ROLLBACK_INCOMPLETE' 'rollback swallowed an incomplete cleanup'
+        Assert-True (Test-Path -LiteralPath (Join-Path $createdDirectory 'concurrent.txt') -PathType Leaf) 'rollback deleted an untracked concurrent file'
+    }
+
+    Invoke-Test 'failed Apply rolls back newly created directories' {
+        $repo = New-TestRepository
+        Add-TestAdapters $repo
+        New-Item -ItemType Directory -Path (Join-Path $repo '.engineering/pipeline.json') | Out-Null
+        $before = Get-TreeFingerprint $repo
+        $result = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeNew', '-Json')
+        Assert-Equal $result.ExitCode 4 $result.Raw
+        Assert-Equal $result.Json.state 'UNSUPPORTED' 'invalid marker destination did not fail closed'
+        Assert-Equal (Get-TreeFingerprint $repo) $before 'failed Apply left files or directories behind'
+    }
+
     Invoke-Test 'tampered managed file is STALE and is not repaired implicitly' {
         $repo = New-TestRepository
         Add-TestAdapters $repo
@@ -187,8 +444,35 @@ try {
         Assert-Equal $result.ExitCode 0 $result.Raw
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $repo '.engineering/adapter-ran.txt'))) 'Detect executed an adapter'
     }
+
+    Invoke-Test 'JSON state and validation outputs redact absolute repository path' {
+        $repo = New-TestRepository
+        Add-TestAdapters $repo
+        $apply = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Apply', '-AuthorizeNew', '-Json')
+        Assert-Equal $apply.ExitCode 0 $apply.Raw
+        $enableError = Invoke-AutomationScript $enableScript @('-TargetPath', $repo, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/missing.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', $automationRef, '-Json')
+        Assert-Equal $enableError.ExitCode 4 $enableError.Raw
+        foreach ($result in @($apply, $enableError)) {
+            Assert-True ($result.Json.PSObject.Properties.Name -notcontains 'repository') 'Enable JSON exposed repository property'
+            Assert-True (-not $result.Raw.Contains((Split-Path -Leaf $repo), [StringComparison]::OrdinalIgnoreCase)) 'Enable JSON exposed repository path text'
+        }
+        foreach ($scriptPath in @($stateScript, $testScript)) {
+            $result = Invoke-AutomationScript $scriptPath @('-TargetPath', $repo, '-Json')
+            Assert-Equal $result.ExitCode 0 $result.Raw
+            Assert-True ($result.Json.PSObject.Properties.Name -notcontains 'repository') 'JSON exposed repository property'
+            Assert-True (-not $result.Raw.Contains((Split-Path -Leaf $repo), [StringComparison]::OrdinalIgnoreCase)) 'JSON exposed repository path text'
+        }
+    }
 }
 finally {
+    foreach ($path in @($script:TestReparsePoints)) {
+        if (Test-Path -LiteralPath $path) {
+            $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            if ($null -ne $item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                [IO.Directory]::Delete($path)
+            }
+        }
+    }
     foreach ($path in @($script:TempRoots)) {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
     }

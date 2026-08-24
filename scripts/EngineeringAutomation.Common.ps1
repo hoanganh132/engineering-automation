@@ -1,11 +1,12 @@
 Set-StrictMode -Version Latest
 
 $script:EngineeringToolingVersion = '0.1.0'
-$script:EngineeringManagedPaths = @(
-    '.github/workflows/ci.yml',
-    '.github/workflows/release.yml',
-    '.github/dependabot.yml'
+$script:EngineeringManagedInventory = @(
+    [pscustomobject]@{ Role = 'ci-workflow'; Path = '.github/workflows/ci.yml'; HashMode = 'text-lf' },
+    [pscustomobject]@{ Role = 'release-workflow'; Path = '.github/workflows/release.yml'; HashMode = 'text-lf' },
+    [pscustomobject]@{ Role = 'dependency-updates'; Path = '.github/dependabot.yml'; HashMode = 'text-lf' }
 )
+$script:EngineeringManagedPaths = @($script:EngineeringManagedInventory | ForEach-Object { $_.Path })
 $script:EngineeringProfileRunners = @{
     powershell = 'windows-latest'
     node       = 'ubuntu-latest'
@@ -22,11 +23,38 @@ function Get-EngineeringSha256 {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
 }
 
+function ConvertTo-EngineeringCanonicalText {
+    param([AllowEmptyString()][string]$Text)
+    return $Text.Replace("`r`n", "`n").Replace("`r", "`n")
+}
+
 function Get-EngineeringTextSha256 {
-    param([Parameter(Mandatory)][string]$Text)
-    $bytes = [Text.UTF8Encoding]::new($false).GetBytes($Text)
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-EngineeringCanonicalText -Text $Text))
     $hash = [Security.Cryptography.SHA256]::HashData($bytes)
     return [Convert]::ToHexString($hash).ToLowerInvariant()
+}
+
+# Inventory records persist the mode: text-lf hashes canonical LF UTF-8 text; binary hashes raw bytes.
+function Get-EngineeringFileHashRecord {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][ValidateSet('text-lf', 'binary')][string]$HashMode
+    )
+    if ($HashMode -eq 'text-lf') {
+        $sha256 = Get-EngineeringTextSha256 -Text ([IO.File]::ReadAllText($Path))
+    }
+    else {
+        $sha256 = Get-EngineeringSha256 -Path $Path
+    }
+    return [pscustomobject]@{ HashMode = $HashMode; Sha256 = $sha256 }
+}
+
+function ConvertTo-EngineeringPublicReason {
+    param([AllowEmptyString()][string]$Message)
+    $firstLine = ($Message -split "`r?`n")[0]
+    if ($firstLine -match '^[A-Z][A-Z0-9_]{2,80}$') { return $firstLine }
+    return 'OPERATION_FAILED'
 }
 
 function Test-EngineeringPathUnderRoot {
@@ -34,6 +62,23 @@ function Test-EngineeringPathUnderRoot {
     $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
     $pathFull = [IO.Path]::GetFullPath($Path)
     return $pathFull.StartsWith($rootFull + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function ConvertTo-EngineeringCanonicalRelativePath {
+    param([Parameter(Mandatory)][string]$RelativePath)
+    if ([string]::IsNullOrWhiteSpace($RelativePath) -or [IO.Path]::IsPathRooted($RelativePath)) { throw 'RELATIVE_PATH_REQUIRED' }
+    $normalized = $RelativePath.Replace('\', '/')
+    if ($normalized.Contains(':') -or $normalized.StartsWith('/') -or $normalized.EndsWith('/') -or $normalized.Contains('//')) {
+        throw 'PATH_TRAVERSAL_REJECTED'
+    }
+    $segments = @($normalized -split '/')
+    if ($segments.Count -eq 0 -or @($segments | Where-Object { [string]::IsNullOrWhiteSpace($_) -or $_ -eq '.' -or $_ -eq '..' }).Count -gt 0) {
+        throw 'PATH_TRAVERSAL_REJECTED'
+    }
+    if (@($segments | Where-Object { $_ -cnotmatch '^[A-Za-z0-9._-]+$' }).Count -gt 0) {
+        throw 'PATH_CHARACTER_REJECTED'
+    }
+    return ($segments -join '/')
 }
 
 function Assert-EngineeringNoReparseChain {
@@ -44,6 +89,9 @@ function Assert-EngineeringNoReparseChain {
         -not [string]::Equals($rootFull.TrimEnd('\', '/'), $pathFull.TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)) {
         throw 'PATH_OUTSIDE_REPOSITORY'
     }
+    $rootItem = Get-Item -LiteralPath $rootFull -Force -ErrorAction Stop
+    if ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'TARGET_REPARSE_REJECTED' }
+    if (-not $rootItem.PSIsContainer) { throw 'TARGET_NOT_DIRECTORY' }
     $current = $rootFull
     $relative = [IO.Path]::GetRelativePath($rootFull, $pathFull)
     if ($relative -eq '.') { $relative = '' }
@@ -84,11 +132,7 @@ function Resolve-EngineeringRelativePath {
         [ValidateSet('Any', 'File', 'Directory')][string]$ExpectedType = 'Any',
         [switch]$MustExist
     )
-    if ([string]::IsNullOrWhiteSpace($RelativePath) -or [IO.Path]::IsPathRooted($RelativePath)) { throw 'RELATIVE_PATH_REQUIRED' }
-    $normalized = $RelativePath.Replace('\', '/')
-    if ($normalized -match '(^|/)\.\.(/|$)' -or $normalized -match '(^|/)\.(/|$)' -or $normalized.StartsWith('/')) {
-        throw 'PATH_TRAVERSAL_REJECTED'
-    }
+    $normalized = ConvertTo-EngineeringCanonicalRelativePath -RelativePath $RelativePath
     $full = [IO.Path]::GetFullPath((Join-Path $Repository $normalized))
     if (-not (Test-EngineeringPathUnderRoot -Root $Repository -Path $full)) { throw 'PATH_OUTSIDE_REPOSITORY' }
     Assert-EngineeringNoReparseChain -Root $Repository -Path $full
@@ -127,63 +171,232 @@ function Get-EngineeringDesiredManagedFiles {
         [Parameter(Mandatory)][string]$Profile,
         [Parameter(Mandatory)][string]$AutomationRef
     )
-    if (-not $script:EngineeringProfileRunners.ContainsKey($Profile)) { throw 'PROFILE_UNSUPPORTED' }
+    if (@($script:EngineeringProfileRunners.Keys) -cnotcontains $Profile) { throw 'PROFILE_UNSUPPORTED' }
     if ($AutomationRef -notmatch '^[0-9a-f]{40}$') { throw 'AUTOMATION_REF_INVALID' }
     $templateRoot = Get-EngineeringTemplateRoot
     $result = [ordered]@{}
-    foreach ($relative in $script:EngineeringManagedPaths) {
+    foreach ($inventoryEntry in $script:EngineeringManagedInventory) {
+        $relative = [string]$inventoryEntry.Path
         $templatePath = Join-Path $templateRoot $relative
         if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf)) { throw 'TEMPLATE_MISSING' }
-        $content = [IO.File]::ReadAllText($templatePath).Replace('__AUTOMATION_REF__', $AutomationRef)
+        $content = ConvertTo-EngineeringCanonicalText -Text ([IO.File]::ReadAllText($templatePath).Replace('__AUTOMATION_REF__', $AutomationRef))
         $result[$relative] = $content
     }
     return $result
 }
 
+function Test-EngineeringObjectHasProperties {
+    param([AllowNull()]$Value, [Parameter(Mandatory)][string[]]$Names)
+    if ($null -eq $Value) { return $false }
+    $available = @($Value.PSObject.Properties.Name)
+    foreach ($name in $Names) {
+        if ($available -notcontains $name) { return $false }
+    }
+    return $true
+}
+
 function Get-EngineeringEnrollmentResult {
     param([Parameter(Mandatory)][string]$Repository)
-    $markerPath = Join-Path $Repository '.engineering/pipeline.json'
+    $markerPath = Resolve-EngineeringRelativeFile -Repository $Repository -RelativePath '.engineering/pipeline.json'
     if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
         return [pscustomobject]@{ State = 'ABSENT'; Reason = 'MARKER_MISSING'; Marker = $null }
     }
     try {
         $marker = Get-Content -LiteralPath $markerPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $requiredMarkerProperties = @(
+            'schemaVersion', 'toolingVersion', 'profile', 'runner', 'automationRef',
+            'verificationAdapter', 'packagingAdapter', 'artifactRoot', 'managedFiles', 'projectFiles'
+        )
+        if (-not (Test-EngineeringObjectHasProperties -Value $marker -Names $requiredMarkerProperties)) {
+            return [pscustomobject]@{ State = 'STALE'; Reason = 'MARKER_CONTRACT_INVALID'; Marker = $marker }
+        }
         if ($marker.schemaVersion -ne 1) { return [pscustomobject]@{ State = 'UNSUPPORTED'; Reason = 'SCHEMA_UNSUPPORTED'; Marker = $marker } }
         if ($marker.toolingVersion -ne $script:EngineeringToolingVersion) { return [pscustomobject]@{ State = 'STALE'; Reason = 'TOOLING_VERSION_MISMATCH'; Marker = $marker } }
-        if (-not $script:EngineeringProfileRunners.ContainsKey([string]$marker.profile)) { return [pscustomobject]@{ State = 'UNSUPPORTED'; Reason = 'PROFILE_UNSUPPORTED'; Marker = $marker } }
+        if (@($script:EngineeringProfileRunners.Keys) -cnotcontains [string]$marker.profile) { return [pscustomobject]@{ State = 'UNSUPPORTED'; Reason = 'PROFILE_UNSUPPORTED'; Marker = $marker } }
         if ([string]$marker.runner -ne $script:EngineeringProfileRunners[[string]$marker.profile]) { return [pscustomobject]@{ State = 'STALE'; Reason = 'RUNNER_MISMATCH'; Marker = $marker } }
+        if ([string]$marker.automationRef -notmatch '^[0-9a-f]{40}$') { return [pscustomobject]@{ State = 'STALE'; Reason = 'AUTOMATION_REF_INVALID'; Marker = $marker } }
+        if ([string]$marker.artifactRoot -ne '.engineering/artifacts') { return [pscustomobject]@{ State = 'STALE'; Reason = 'ARTIFACT_ROOT_MISMATCH'; Marker = $marker } }
+
+        $verificationAdapter = ConvertTo-EngineeringCanonicalRelativePath -RelativePath ([string]$marker.verificationAdapter)
+        $packagingAdapter = ConvertTo-EngineeringCanonicalRelativePath -RelativePath ([string]$marker.packagingAdapter)
+        if ([string]$marker.verificationAdapter -cne $verificationAdapter -or
+            [string]$marker.packagingAdapter -cne $packagingAdapter -or
+            $verificationAdapter -eq $packagingAdapter -or
+            [IO.Path]::GetExtension($verificationAdapter) -ne '.ps1' -or
+            [IO.Path]::GetExtension($packagingAdapter) -ne '.ps1') {
+            return [pscustomobject]@{ State = 'STALE'; Reason = 'PROJECT_INVENTORY_MISMATCH'; Marker = $marker }
+        }
+
         $desired = Get-EngineeringDesiredManagedFiles -Profile ([string]$marker.profile) -AutomationRef ([string]$marker.automationRef)
         $managed = @($marker.managedFiles)
-        if ($managed.Count -ne $desired.Count) { return [pscustomobject]@{ State = 'STALE'; Reason = 'MANAGED_INVENTORY_MISMATCH'; Marker = $marker } }
-        foreach ($entry in $managed) {
-            $relative = [string]$entry.path
-            if (-not $desired.Contains($relative)) { return [pscustomobject]@{ State = 'STALE'; Reason = 'MANAGED_PATH_UNKNOWN'; Marker = $marker } }
+        if ($managed.Count -ne $script:EngineeringManagedInventory.Count) { return [pscustomobject]@{ State = 'STALE'; Reason = 'MANAGED_INVENTORY_MISMATCH'; Marker = $marker } }
+        for ($index = 0; $index -lt $script:EngineeringManagedInventory.Count; $index++) {
+            $entry = $managed[$index]
+            $expected = $script:EngineeringManagedInventory[$index]
+            if (-not (Test-EngineeringObjectHasProperties -Value $entry -Names @('role', 'path', 'hashMode', 'sha256')) -or
+                [string]$entry.role -cne [string]$expected.Role -or
+                [string]$entry.path -cne [string]$expected.Path -or
+                [string]$entry.hashMode -cne [string]$expected.HashMode -or
+                [string]$entry.sha256 -notmatch '^[0-9a-f]{64}$') {
+                return [pscustomobject]@{ State = 'STALE'; Reason = 'MANAGED_INVENTORY_MISMATCH'; Marker = $marker }
+            }
+            $relative = [string]$expected.Path
             $file = Resolve-EngineeringRelativeFile -Repository $Repository -RelativePath $relative -MustExist
-            $actualHash = Get-EngineeringSha256 $file
-            if ($actualHash -ne [string]$entry.sha256) { return [pscustomobject]@{ State = 'STALE'; Reason = 'MANAGED_HASH_MISMATCH'; Marker = $marker } }
-            if ([IO.File]::ReadAllText($file) -ne [string]$desired[$relative]) { return [pscustomobject]@{ State = 'STALE'; Reason = 'MANAGED_CONTENT_MISMATCH'; Marker = $marker } }
+            $actualHash = Get-EngineeringFileHashRecord -Path $file -HashMode ([string]$expected.HashMode)
+            if ($actualHash.Sha256 -cne [string]$entry.sha256) { return [pscustomobject]@{ State = 'STALE'; Reason = 'MANAGED_HASH_MISMATCH'; Marker = $marker } }
+            if ((ConvertTo-EngineeringCanonicalText -Text ([IO.File]::ReadAllText($file))) -cne [string]$desired[$relative]) {
+                return [pscustomobject]@{ State = 'STALE'; Reason = 'MANAGED_CONTENT_MISMATCH'; Marker = $marker }
+            }
         }
-        foreach ($entry in @($marker.projectFiles)) {
-            $file = Resolve-EngineeringRelativeFile -Repository $Repository -RelativePath ([string]$entry.path) -MustExist
-            if ((Get-EngineeringSha256 $file) -ne [string]$entry.sha256) { return [pscustomobject]@{ State = 'STALE'; Reason = 'PROJECT_FILE_HASH_MISMATCH'; Marker = $marker } }
+
+        $projectRequirements = @(
+            [pscustomobject]@{ Role = 'verification'; Path = $verificationAdapter; HashMode = 'text-lf' },
+            [pscustomobject]@{ Role = 'packaging'; Path = $packagingAdapter; HashMode = 'text-lf' }
+        )
+        $projectFiles = @($marker.projectFiles)
+        if ($projectFiles.Count -ne $projectRequirements.Count) {
+            return [pscustomobject]@{ State = 'STALE'; Reason = 'PROJECT_INVENTORY_MISMATCH'; Marker = $marker }
+        }
+        for ($index = 0; $index -lt $projectRequirements.Count; $index++) {
+            $entry = $projectFiles[$index]
+            $expected = $projectRequirements[$index]
+            if (-not (Test-EngineeringObjectHasProperties -Value $entry -Names @('role', 'path', 'hashMode', 'sha256')) -or
+                [string]$entry.role -cne [string]$expected.Role -or
+                [string]$entry.path -cne [string]$expected.Path -or
+                [string]$entry.hashMode -cne [string]$expected.HashMode -or
+                [string]$entry.sha256 -notmatch '^[0-9a-f]{64}$') {
+                return [pscustomobject]@{ State = 'STALE'; Reason = 'PROJECT_INVENTORY_MISMATCH'; Marker = $marker }
+            }
+            $file = Resolve-EngineeringRelativeFile -Repository $Repository -RelativePath ([string]$expected.Path) -MustExist
+            $actualHash = Get-EngineeringFileHashRecord -Path $file -HashMode ([string]$expected.HashMode)
+            if ($actualHash.Sha256 -cne [string]$entry.sha256) { return [pscustomobject]@{ State = 'STALE'; Reason = 'PROJECT_FILE_HASH_MISMATCH'; Marker = $marker } }
         }
         return [pscustomobject]@{ State = 'CURRENT'; Reason = 'OK'; Marker = $marker }
     }
     catch {
-        return [pscustomobject]@{ State = 'STALE'; Reason = ($_.Exception.Message -split "`r?`n")[0]; Marker = $null }
+        return [pscustomobject]@{ State = 'STALE'; Reason = (ConvertTo-EngineeringPublicReason -Message $_.Exception.Message); Marker = $null }
     }
 }
 
+function New-EngineeringSafeDirectoryChain {
+    param(
+        [Parameter(Mandatory)][string]$Repository,
+        [Parameter(Mandatory)][string]$Directory,
+        [Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.List[string]]$CreatedDirectories
+    )
+    $repositoryFull = [IO.Path]::GetFullPath($Repository).TrimEnd('\', '/')
+    $directoryFull = [IO.Path]::GetFullPath($Directory).TrimEnd('\', '/')
+    if (-not [string]::Equals($repositoryFull, $directoryFull, [StringComparison]::OrdinalIgnoreCase) -and
+        -not (Test-EngineeringPathUnderRoot -Root $repositoryFull -Path $directoryFull)) {
+        throw 'PATH_OUTSIDE_REPOSITORY'
+    }
+    Assert-EngineeringNoReparseChain -Root $repositoryFull -Path $repositoryFull
+    if ([string]::Equals($repositoryFull, $directoryFull, [StringComparison]::OrdinalIgnoreCase)) { return }
+
+    $current = $repositoryFull
+    $relative = [IO.Path]::GetRelativePath($repositoryFull, $directoryFull)
+    foreach ($segment in @($relative -split '[\\/]' | Where-Object { $_ })) {
+        Assert-EngineeringNoReparseChain -Root $repositoryFull -Path $current
+        $current = Join-Path $current $segment
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+        if ($null -eq $item) {
+            [IO.Directory]::CreateDirectory($current) | Out-Null
+            $CreatedDirectories.Add($current)
+            $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+        }
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'REPARSE_POINT_REJECTED' }
+        if (-not $item.PSIsContainer) { throw 'DIRECTORY_REQUIRED' }
+        Assert-EngineeringNoReparseChain -Root $repositoryFull -Path $current
+    }
+}
+
+function Remove-EngineeringPendingFileSafely {
+    param(
+        [Parameter(Mandatory)][string]$Repository,
+        [Parameter(Mandatory)][string]$Path
+    )
+    try {
+        Assert-EngineeringNoReparseChain -Root $Repository -Path $Path
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+        if ($null -ne $item -and -not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+        }
+    }
+    catch { }
+}
+
 function Write-EngineeringFileAtomic {
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Content)
-    $parent = Split-Path -Parent $Path
-    if (-not (Test-Path -LiteralPath $parent -PathType Container)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+    param(
+        [Parameter(Mandatory)][string]$Repository,
+        [Parameter(Mandatory)][string]$RelativePath,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Content,
+        [Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.List[string]]$CreatedFiles,
+        [Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.List[string]]$CreatedDirectories
+    )
+    $canonicalRelativePath = ConvertTo-EngineeringCanonicalRelativePath -RelativePath $RelativePath
+    $target = Resolve-EngineeringRelativeFile -Repository $Repository -RelativePath $canonicalRelativePath
+    $parent = Split-Path -Parent $target
+    New-EngineeringSafeDirectoryChain -Repository $Repository -Directory $parent -CreatedDirectories $CreatedDirectories
+    $target = Resolve-EngineeringRelativeFile -Repository $Repository -RelativePath $canonicalRelativePath
+    if ($null -ne (Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue)) { throw 'TARGET_ALREADY_EXISTS' }
+    Assert-EngineeringNoReparseChain -Root $Repository -Path $parent
     $pending = Join-Path $parent ('.engineering-pending-' + [guid]::NewGuid().ToString('N'))
     try {
-        [IO.File]::WriteAllText($pending, $Content, [Text.UTF8Encoding]::new($false))
-        Move-Item -LiteralPath $pending -Destination $Path -ErrorAction Stop
+        $stream = [IO.FileStream]::new($pending, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            $bytes = [Text.UTF8Encoding]::new($false).GetBytes($Content)
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        }
+        finally {
+            $stream.Dispose()
+        }
+        $pendingRelative = [IO.Path]::GetRelativePath($Repository, $pending).Replace('\', '/')
+        $null = Resolve-EngineeringRelativeFile -Repository $Repository -RelativePath $pendingRelative -MustExist
+        Assert-EngineeringNoReparseChain -Root $Repository -Path $target
+        if ($null -ne (Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue)) { throw 'TARGET_ALREADY_EXISTS' }
+        [IO.File]::Move($pending, $target, $false)
+        $CreatedFiles.Add($target)
+        $null = Resolve-EngineeringRelativeFile -Repository $Repository -RelativePath $canonicalRelativePath -MustExist
     }
     finally {
-        if (Test-Path -LiteralPath $pending -PathType Leaf) { Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue }
+        Remove-EngineeringPendingFileSafely -Repository $Repository -Path $pending
     }
+}
+
+function Undo-EngineeringCreatedPaths {
+    param(
+        [Parameter(Mandatory)][string]$Repository,
+        [Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.List[string]]$CreatedFiles,
+        [Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.List[string]]$CreatedDirectories
+    )
+    $rollbackIncomplete = $false
+    foreach ($path in @($CreatedFiles) | Sort-Object Length -Descending) {
+        try {
+            Assert-EngineeringNoReparseChain -Root $Repository -Path $path
+            $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            if ($null -ne $item -and -not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+            }
+            elseif ($null -ne $item) {
+                $rollbackIncomplete = $true
+            }
+        }
+        catch { $rollbackIncomplete = $true }
+    }
+    foreach ($path in @($CreatedDirectories) | Sort-Object Length -Descending) {
+        try {
+            Assert-EngineeringNoReparseChain -Root $Repository -Path $path
+            $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            if ($null -ne $item -and $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+                @(Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop).Count -eq 0) {
+                [IO.Directory]::Delete($path, $false)
+            }
+            elseif ($null -ne $item) {
+                $rollbackIncomplete = $true
+            }
+        }
+        catch { $rollbackIncomplete = $true }
+    }
+    if ($rollbackIncomplete) { throw 'ROLLBACK_INCOMPLETE' }
 }

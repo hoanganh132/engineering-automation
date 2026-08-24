@@ -21,13 +21,12 @@ try {
         schemaVersion = 1
         state = $state
         reason = $enrollment.Reason
-        repository = $repository
     }
     if ($Json) { Write-EngineeringJson $result } else { $result }
     exit $exitCode
 }
 catch {
-    $result = [ordered]@{ schemaVersion = 1; state = 'UNSUPPORTED'; reason = ($_.Exception.Message -split "`r?`n")[0] }
+    $result = [ordered]@{ schemaVersion = 1; state = 'UNSUPPORTED'; reason = (ConvertTo-EngineeringPublicReason -Message $_.Exception.Message) }
     if ($Json) { Write-EngineeringJson $result } else { $result }
     exit 4
 }
