@@ -1,0 +1,23 @@
+name: Package engineering release
+description: Package a validated artifact directory with inventory and SHA-256 read-back.
+inputs:
+  artifact-root:
+    description: Repository-relative artifact root
+    required: true
+  archive-name:
+    description: Candidate archive filename
+    required: false
+    default: release.zip
+  output-directory:
+    description: Absolute output directory
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: >-
+        & "$env:GITHUB_ACTION_PATH/New-EngineeringReleasePackage.ps1"
+        -RepositoryPath "$env:GITHUB_WORKSPACE"
+        -ArtifactRoot "${{ inputs.artifact-root }}"
+        -OutputDirectory "${{ inputs.output-directory }}"
+        -ArchiveName "${{ inputs.archive-name }}"

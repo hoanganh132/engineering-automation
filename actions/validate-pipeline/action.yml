@@ -1,0 +1,27 @@
+name: Validate engineering pipeline
+description: Validate the repository-owned engineering pipeline manifest and emit allowlisted values.
+inputs:
+  manifest-path:
+    description: Repository-relative manifest path
+    required: false
+    default: .engineering/pipeline.json
+outputs:
+  profile:
+    value: ${{ steps.validate.outputs.profile }}
+  runner:
+    value: ${{ steps.validate.outputs.runner }}
+  verification-adapter:
+    value: ${{ steps.validate.outputs.verification_adapter }}
+  packaging-adapter:
+    value: ${{ steps.validate.outputs.packaging_adapter }}
+  artifact-root:
+    value: ${{ steps.validate.outputs.artifact_root }}
+runs:
+  using: composite
+  steps:
+    - id: validate
+      shell: pwsh
+      run: >-
+        & "$env:GITHUB_ACTION_PATH/Validate-EngineeringPipeline.ps1"
+        -RepositoryPath "$env:GITHUB_WORKSPACE"
+        -ManifestPath "${{ inputs.manifest-path }}"

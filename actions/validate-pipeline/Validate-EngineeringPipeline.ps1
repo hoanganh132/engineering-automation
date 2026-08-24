@@ -1,0 +1,77 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$RepositoryPath,
+    [string]$ManifestPath = '.engineering/pipeline.json',
+    [switch]$Json
+)
+
+Set-StrictMode -Version Latest
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'scripts/EngineeringAutomation.Common.ps1')
+
+function Stop-Validation {
+    param([string]$RuleId, [string]$SafePath = '.engineering/pipeline.json')
+    $result = [ordered]@{ schemaVersion = 1; state = 'REJECTED'; ruleId = $RuleId; path = $SafePath }
+    if ($Json) { Write-EngineeringJson $result } else { $result }
+    exit 2
+}
+
+try {
+    $repository = Resolve-EngineeringRepository -TargetPath $RepositoryPath
+    try { $manifestFile = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $ManifestPath -MustExist }
+    catch { Stop-Validation -RuleId 'MANIFEST_PATH_INVALID' -SafePath $ManifestPath.Replace('\', '/') }
+    try { $manifest = Get-Content -LiteralPath $manifestFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop }
+    catch { Stop-Validation -RuleId 'MANIFEST_JSON_INVALID' -SafePath $ManifestPath.Replace('\', '/') }
+
+    if ($manifest.schemaVersion -ne 1) { Stop-Validation -RuleId 'SCHEMA_UNSUPPORTED' }
+    $profile = [string]$manifest.profile
+    if (-not $script:EngineeringProfileRunners.ContainsKey($profile)) { Stop-Validation -RuleId 'PROFILE_UNSUPPORTED' }
+    $runner = $script:EngineeringProfileRunners[$profile]
+    if ([string]$manifest.runner -ne $runner) { Stop-Validation -RuleId 'RUNNER_NOT_ALLOWLISTED' }
+
+    $verification = [string]$manifest.verificationAdapter
+    $packaging = [string]$manifest.packagingAdapter
+    try {
+        if ($verification.Contains('\') -or [IO.Path]::GetExtension($verification) -ne '.ps1') { throw 'invalid' }
+        [void](Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $verification -MustExist)
+    }
+    catch { Stop-Validation -RuleId 'ADAPTER_PATH_INVALID' -SafePath '.engineering/ci/verify.ps1' }
+    try {
+        if ($packaging.Contains('\') -or [IO.Path]::GetExtension($packaging) -ne '.ps1') { throw 'invalid' }
+        [void](Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $packaging -MustExist)
+    }
+    catch { Stop-Validation -RuleId 'ADAPTER_PATH_INVALID' -SafePath '.engineering/ci/package.ps1' }
+
+    $artifactRoot = [string]$manifest.artifactRoot
+    try {
+        if ($artifactRoot.Contains('\')) { throw 'invalid' }
+        [void](Resolve-EngineeringRelativePath -Repository $repository -RelativePath $artifactRoot -ExpectedType Any)
+    }
+    catch { Stop-Validation -RuleId 'ARTIFACT_PATH_INVALID' -SafePath '.engineering/artifacts' }
+
+    $enrollment = Get-EngineeringEnrollmentResult -Repository $repository
+    if ($enrollment.State -ne 'CURRENT') { Stop-Validation -RuleId 'ENROLLMENT_NOT_CURRENT' }
+
+    if ($env:GITHUB_OUTPUT) {
+        @(
+            "profile=$profile",
+            "runner=$runner",
+            "verification_adapter=$verification",
+            "packaging_adapter=$packaging",
+            "artifact_root=$artifactRoot"
+        ) | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
+    }
+    $result = [ordered]@{
+        schemaVersion = 1
+        state = 'VALID'
+        profile = $profile
+        runner = $runner
+        verificationAdapter = $verification
+        packagingAdapter = $packaging
+        artifactRoot = $artifactRoot
+    }
+    if ($Json) { Write-EngineeringJson $result } else { $result }
+    exit 0
+}
+catch {
+    Stop-Validation -RuleId 'VALIDATION_FAILED'
+}

@@ -1,0 +1,159 @@
+[CmdletBinding()]
+param()
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$enableScript = Join-Path $repoRoot 'scripts/Enable-EngineeringPipeline.ps1'
+$validateScript = Join-Path $repoRoot 'actions/validate-pipeline/Validate-EngineeringPipeline.ps1'
+$packageScript = Join-Path $repoRoot 'actions/package-release/New-EngineeringReleasePackage.ps1'
+$scannerScript = Join-Path $repoRoot 'scripts/Test-PublicAutomation.ps1'
+$script:Passed = 0
+$script:Failed = 0
+$script:TempRoots = [Collections.Generic.List[string]]::new()
+
+function Assert-True { param([bool]$Condition, [string]$Message) if (-not $Condition) { throw $Message } }
+function Assert-Equal { param($Actual, $Expected, [string]$Message) if ($Actual -ne $Expected) { throw "$Message expected=<$Expected> actual=<$Actual>" } }
+function Invoke-Test {
+    param([string]$Name, [scriptblock]$Body)
+    try { & $Body; $script:Passed++; Write-Output "PASS $Name" }
+    catch { $script:Failed++; Write-Output "FAIL $Name | $($_.Exception.Message)" }
+}
+
+function New-TestDirectory {
+    param([string]$Prefix = 'engineering-action-test')
+    $path = Join-Path ([IO.Path]::GetTempPath()) ($Prefix + '-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $path | Out-Null
+    $script:TempRoots.Add($path)
+    return $path
+}
+
+function Invoke-JsonScript {
+    param([string]$Script, [string[]]$Arguments)
+    if (-not (Test-Path -LiteralPath $Script -PathType Leaf)) { return [pscustomobject]@{ ExitCode = 127; Json = $null; Raw = 'SCRIPT_MISSING' } }
+    $lines = @(& pwsh -NoProfile -File $Script @Arguments 2>&1)
+    $exit = $LASTEXITCODE
+    $raw = ($lines -join "`n").Trim()
+    $json = $null
+    if ($raw) { try { $json = $raw | ConvertFrom-Json -ErrorAction Stop } catch { } }
+    return [pscustomobject]@{ ExitCode = $exit; Json = $json; Raw = $raw }
+}
+
+function New-EnrolledRepository {
+    $path = New-TestDirectory
+    & git -C $path init -b main | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $path '.engineering/ci') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $path '.engineering/ci/verify.ps1'), "Write-Output 'verify'`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((Join-Path $path '.engineering/ci/package.ps1'), "Write-Output 'package'`n", [Text.UTF8Encoding]::new($false))
+    $apply = Invoke-JsonScript $enableScript @('-TargetPath', $path, '-Profile', 'powershell', '-VerificationAdapter', '.engineering/ci/verify.ps1', '-PackagingAdapter', '.engineering/ci/package.ps1', '-AutomationRef', '2222222222222222222222222222222222222222', '-Apply', '-AuthorizeNew', '-Json')
+    if ($apply.ExitCode -ne 0) { throw "TEST_ENROLLMENT_FAILED $($apply.Raw)" }
+    return $path
+}
+
+function Set-MarkerProperty {
+    param([string]$Repository, [string]$Name, $Value)
+    $path = Join-Path $Repository '.engineering/pipeline.json'
+    $marker = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    $marker.$Name = $Value
+    [IO.File]::WriteAllText($path, (($marker | ConvertTo-Json -Depth 12) + "`n"), [Text.UTF8Encoding]::new($false))
+}
+
+try {
+    Invoke-Test 'validator accepts current allowlisted manifest' {
+        $repo = New-EnrolledRepository
+        $result = Invoke-JsonScript $validateScript @('-RepositoryPath', $repo, '-ManifestPath', '.engineering/pipeline.json', '-Json')
+        Assert-Equal $result.ExitCode 0 $result.Raw
+        Assert-Equal $result.Json.state 'VALID' 'valid manifest was rejected'
+        Assert-Equal $result.Json.runner 'windows-latest' 'runner mapping is wrong'
+        Assert-Equal $result.Json.verificationAdapter '.engineering/ci/verify.ps1' 'adapter output is wrong'
+    }
+
+    Invoke-Test 'validator rejects self-hosted runner without leaking content' {
+        $repo = New-EnrolledRepository
+        Set-MarkerProperty $repo 'runner' 'self-hosted'
+        $result = Invoke-JsonScript $validateScript @('-RepositoryPath', $repo, '-ManifestPath', '.engineering/pipeline.json', '-Json')
+        Assert-Equal $result.ExitCode 2 $result.Raw
+        Assert-Equal $result.Json.ruleId 'RUNNER_NOT_ALLOWLISTED' 'wrong runner rejection rule'
+        Assert-True ($result.Raw -notmatch 'verify fixture|package fixture') 'diagnostic leaked file content'
+    }
+
+    Invoke-Test 'validator rejects traversal adapter path' {
+        $repo = New-EnrolledRepository
+        Set-MarkerProperty $repo 'verificationAdapter' '../outside.ps1'
+        $result = Invoke-JsonScript $validateScript @('-RepositoryPath', $repo, '-ManifestPath', '.engineering/pipeline.json', '-Json')
+        Assert-Equal $result.ExitCode 2 $result.Raw
+        Assert-Equal $result.Json.ruleId 'ADAPTER_PATH_INVALID' 'traversal used the wrong rule'
+    }
+
+    Invoke-Test 'validator rejects unsupported schema and profile' {
+        $repo = New-EnrolledRepository
+        Set-MarkerProperty $repo 'schemaVersion' 9
+        $schema = Invoke-JsonScript $validateScript @('-RepositoryPath', $repo, '-ManifestPath', '.engineering/pipeline.json', '-Json')
+        Assert-Equal $schema.ExitCode 2 $schema.Raw
+        Assert-Equal $schema.Json.ruleId 'SCHEMA_UNSUPPORTED' 'schema rejection rule is wrong'
+        Set-MarkerProperty $repo 'schemaVersion' 1
+        Set-MarkerProperty $repo 'profile' 'arbitrary-shell'
+        $profile = Invoke-JsonScript $validateScript @('-RepositoryPath', $repo, '-ManifestPath', '.engineering/pipeline.json', '-Json')
+        Assert-Equal $profile.ExitCode 2 $profile.Raw
+        Assert-Equal $profile.Json.ruleId 'PROFILE_UNSUPPORTED' 'profile rejection rule is wrong'
+    }
+
+    Invoke-Test 'packager creates archive inventory and checksum with read-back' {
+        $repo = New-EnrolledRepository
+        $artifactRoot = Join-Path $repo '.engineering/artifacts'
+        New-Item -ItemType Directory -Path (Join-Path $artifactRoot 'nested') -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $artifactRoot 'nested/result.txt'), "release payload`n", [Text.UTF8Encoding]::new($false))
+        $output = New-TestDirectory -Prefix 'engineering-package-output'
+        $result = Invoke-JsonScript $packageScript @('-RepositoryPath', $repo, '-ArtifactRoot', '.engineering/artifacts', '-OutputDirectory', $output, '-ArchiveName', 'candidate.zip', '-Json')
+        Assert-Equal $result.ExitCode 0 $result.Raw
+        Assert-Equal $result.Json.state 'PACKAGED' 'package did not complete'
+        foreach ($name in @('candidate.zip', 'inventory.json', 'checksums.txt')) {
+            Assert-True (Test-Path -LiteralPath (Join-Path $output $name) -PathType Leaf) "missing package output $name"
+        }
+        $inventory = Get-Content -LiteralPath (Join-Path $output 'inventory.json') -Raw | ConvertFrom-Json
+        Assert-Equal @($inventory.files).Count 1 'inventory count is wrong'
+        Assert-Equal $inventory.files[0].path 'nested/result.txt' 'inventory path is wrong'
+    }
+
+    Invoke-Test 'packager rejects a junction and writes no candidate' {
+        $repo = New-EnrolledRepository
+        $artifactRoot = Join-Path $repo '.engineering/artifacts'
+        $outside = New-TestDirectory -Prefix 'engineering-package-outside'
+        [IO.File]::WriteAllText((Join-Path $outside 'outside.txt'), 'outside', [Text.UTF8Encoding]::new($false))
+        New-Item -ItemType Directory -Path $artifactRoot -Force | Out-Null
+        $junction = Join-Path $artifactRoot 'linked'
+        New-Item -ItemType Junction -Path $junction -Target $outside | Out-Null
+        $output = New-TestDirectory -Prefix 'engineering-package-output'
+        try {
+            $result = Invoke-JsonScript $packageScript @('-RepositoryPath', $repo, '-ArtifactRoot', '.engineering/artifacts', '-OutputDirectory', $output, '-ArchiveName', 'candidate.zip', '-Json')
+            Assert-Equal $result.ExitCode 2 $result.Raw
+            Assert-Equal $result.Json.ruleId 'ARTIFACT_LINK_REJECTED' 'link rejection rule is wrong'
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $output 'candidate.zip'))) 'rejected package left an archive'
+        }
+        finally {
+            if (Test-Path -LiteralPath $junction) { Remove-Item -LiteralPath $junction -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    Invoke-Test 'public scanner reports rule ids without echoing a synthetic secret' {
+        $scanRoot = New-TestDirectory -Prefix 'engineering-public-scan'
+        $secret = ('gh' + 'p_' + ('a' * 36))
+        [IO.File]::WriteAllText((Join-Path $scanRoot 'bad.txt'), $secret, [Text.UTF8Encoding]::new($false))
+        $result = Invoke-JsonScript $scannerScript @('-Path', $scanRoot, '-Json')
+        Assert-Equal $result.ExitCode 2 $result.Raw
+        Assert-Equal $result.Json.state 'REJECTED' 'scanner accepted a secret pattern'
+        Assert-True ($result.Raw -notlike "*$secret*") 'scanner echoed the synthetic secret'
+        Assert-True (@($result.Json.findings.ruleId) -contains 'SECRET_PATTERN') 'secret rule id is missing'
+    }
+}
+finally {
+    foreach ($path in @($script:TempRoots)) {
+        if (Test-Path -LiteralPath $path) {
+            Get-ChildItem -LiteralPath $path -Recurse -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Remove-Item -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Write-Output "RESULT passed=$script:Passed failed=$script:Failed"
+if ($script:Failed -gt 0) { exit 1 }

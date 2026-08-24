@@ -77,10 +77,11 @@ function Resolve-EngineeringRepository {
     return $root
 }
 
-function Resolve-EngineeringRelativeFile {
+function Resolve-EngineeringRelativePath {
     param(
         [Parameter(Mandatory)][string]$Repository,
         [Parameter(Mandatory)][string]$RelativePath,
+        [ValidateSet('Any', 'File', 'Directory')][string]$ExpectedType = 'Any',
         [switch]$MustExist
     )
     if ([string]::IsNullOrWhiteSpace($RelativePath) -or [IO.Path]::IsPathRooted($RelativePath)) { throw 'RELATIVE_PATH_REQUIRED' }
@@ -91,13 +92,23 @@ function Resolve-EngineeringRelativeFile {
     $full = [IO.Path]::GetFullPath((Join-Path $Repository $normalized))
     if (-not (Test-EngineeringPathUnderRoot -Root $Repository -Path $full)) { throw 'PATH_OUTSIDE_REPOSITORY' }
     Assert-EngineeringNoReparseChain -Root $Repository -Path $full
-    if ($MustExist -and -not (Test-Path -LiteralPath $full -PathType Leaf)) { throw 'REQUIRED_FILE_MISSING' }
+    if ($MustExist -and -not (Test-Path -LiteralPath $full)) { throw 'REQUIRED_PATH_MISSING' }
     if (Test-Path -LiteralPath $full) {
         $item = Get-Item -LiteralPath $full -Force
-        if ($item.PSIsContainer) { throw 'REGULAR_FILE_REQUIRED' }
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'REPARSE_POINT_REJECTED' }
+        if ($ExpectedType -eq 'File' -and $item.PSIsContainer) { throw 'REGULAR_FILE_REQUIRED' }
+        if ($ExpectedType -eq 'Directory' -and -not $item.PSIsContainer) { throw 'DIRECTORY_REQUIRED' }
     }
     return $full
+}
+
+function Resolve-EngineeringRelativeFile {
+    param(
+        [Parameter(Mandatory)][string]$Repository,
+        [Parameter(Mandatory)][string]$RelativePath,
+        [switch]$MustExist
+    )
+    return Resolve-EngineeringRelativePath -Repository $Repository -RelativePath $RelativePath -ExpectedType File -MustExist:$MustExist
 }
 
 function Test-EngineeringHasHead {
