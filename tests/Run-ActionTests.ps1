@@ -7,6 +7,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $enableScript = Join-Path $repoRoot 'scripts/Enable-EngineeringPipeline.ps1'
 $validateScript = Join-Path $repoRoot 'actions/validate-pipeline/Validate-EngineeringPipeline.ps1'
 $packageScript = Join-Path $repoRoot 'actions/package-release/New-EngineeringReleasePackage.ps1'
+$publishScript = Join-Path $repoRoot 'actions/publish-release/Publish-EngineeringRelease.ps1'
 $scannerScript = Join-Path $repoRoot 'scripts/Test-PublicAutomation.ps1'
 $script:Passed = 0
 $script:Failed = 0
@@ -56,6 +57,17 @@ function Set-MarkerProperty {
     $marker = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
     $marker.$Name = $Value
     [IO.File]::WriteAllText($path, (($marker | ConvertTo-Json -Depth 12) + "`n"), [Text.UTF8Encoding]::new($false))
+}
+
+function New-CandidatePackage {
+    $repo = New-EnrolledRepository
+    $artifactRoot = Join-Path $repo '.engineering/artifacts'
+    New-Item -ItemType Directory -Path $artifactRoot -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $artifactRoot 'payload.txt'), "candidate payload`n", [Text.UTF8Encoding]::new($false))
+    $output = New-TestDirectory -Prefix 'engineering-candidate'
+    $package = Invoke-JsonScript $packageScript @('-RepositoryPath', $repo, '-ArtifactRoot', '.engineering/artifacts', '-OutputDirectory', $output, '-ArchiveName', 'candidate.zip', '-Json')
+    if ($package.ExitCode -ne 0) { throw "TEST_PACKAGE_FAILED $($package.Raw)" }
+    return [pscustomobject]@{ Repository = $repo; CandidateDirectory = $output }
 }
 
 try {
@@ -132,6 +144,100 @@ try {
         }
         finally {
             if (Test-Path -LiteralPath $junction) { Remove-Item -LiteralPath $junction -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    Invoke-Test 'publisher preview verifies candidate and performs zero GitHub mutation' {
+        $candidate = New-CandidatePackage
+        $before = Get-ChildItem -LiteralPath $candidate.CandidateDirectory -File | Sort-Object Name | ForEach-Object { "$($_.Name)|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }
+        $result = Invoke-JsonScript $publishScript @('-CandidateDirectory', $candidate.CandidateDirectory, '-Repository', 'example/engineering-project', '-Version', '1.2.3', '-CommitSha', '3333333333333333333333333333333333333333', '-Json')
+        Assert-Equal $result.ExitCode 0 $result.Raw
+        Assert-Equal $result.Json.state 'PUBLISH_PREVIEW' 'preview state is wrong'
+        Assert-Equal @($result.Json.assets).Count 3 'publisher asset count is wrong'
+        $after = Get-ChildItem -LiteralPath $candidate.CandidateDirectory -File | Sort-Object Name | ForEach-Object { "$($_.Name)|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }
+        Assert-Equal ($after -join "`n") ($before -join "`n") 'publisher preview changed candidate assets'
+    }
+
+    Invoke-Test 'publisher rejects a tampered candidate before GitHub access' {
+        $candidate = New-CandidatePackage
+        Add-Content -LiteralPath (Join-Path $candidate.CandidateDirectory 'candidate.zip') -Value 'tampered'
+        $result = Invoke-JsonScript $publishScript @('-CandidateDirectory', $candidate.CandidateDirectory, '-Repository', 'example/engineering-project', '-Version', '1.2.3', '-CommitSha', '3333333333333333333333333333333333333333', '-Json')
+        Assert-Equal $result.ExitCode 2 $result.Raw
+        Assert-Equal $result.Json.ruleId 'CANDIDATE_CHECKSUM_MISMATCH' 'tampering used the wrong rule'
+    }
+
+    Invoke-Test 'publisher Apply requires a token after candidate verification' {
+        $candidate = New-CandidatePackage
+        $priorGitHubToken = $env:GITHUB_TOKEN
+        $priorGhToken = $env:GH_TOKEN
+        try {
+            $env:GITHUB_TOKEN = $null
+            $env:GH_TOKEN = $null
+            $result = Invoke-JsonScript $publishScript @('-CandidateDirectory', $candidate.CandidateDirectory, '-Repository', 'example/engineering-project', '-Version', '1.2.3', '-CommitSha', '3333333333333333333333333333333333333333', '-Apply', '-Json')
+            Assert-Equal $result.ExitCode 2 $result.Raw
+            Assert-Equal $result.Json.ruleId 'GITHUB_TOKEN_REQUIRED' 'missing token used the wrong rule'
+        }
+        finally {
+            $env:GITHUB_TOKEN = $priorGitHubToken
+            $env:GH_TOKEN = $priorGhToken
+        }
+    }
+
+    Invoke-Test 'publisher Apply creates verifies and publishes one draft with fake GitHub CLI' {
+        $candidate = New-CandidatePackage
+        $fakeRoot = New-TestDirectory -Prefix 'engineering-fake-gh'
+        $fakeBin = Join-Path $fakeRoot 'bin'
+        $fakeState = Join-Path $fakeRoot 'state'
+        New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
+        $fakeGh = @'
+$ErrorActionPreference = 'Stop'
+$argumentsList = @($args)
+if ($argumentsList[0] -eq 'api' -and $argumentsList[1] -like '*/releases/tags/*') { exit 1 }
+if ($argumentsList[0] -eq 'api' -and $argumentsList[1] -like '*/immutable-releases') { Write-Output 'true'; exit 0 }
+if ($argumentsList[0] -eq 'release' -and $argumentsList[1] -eq 'create') {
+    New-Item -ItemType Directory -Path $env:ENGINEERING_FAKE_GH_STATE -Force | Out-Null
+    $assets = @($argumentsList | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+    if ($assets.Count -ne 3) { exit 9 }
+    foreach ($asset in $assets) { Copy-Item -LiteralPath $asset -Destination $env:ENGINEERING_FAKE_GH_STATE }
+    exit 0
+}
+if ($argumentsList[0] -eq 'release' -and $argumentsList[1] -eq 'download') {
+    $index = [Array]::IndexOf($argumentsList, '--dir')
+    if ($index -lt 0) { exit 10 }
+    $destination = $argumentsList[$index + 1]
+    New-Item -ItemType Directory -Path $destination -Force | Out-Null
+    Copy-Item -Path (Join-Path $env:ENGINEERING_FAKE_GH_STATE '*') -Destination $destination
+    exit 0
+}
+if ($argumentsList[0] -eq 'release' -and $argumentsList[1] -eq 'edit') {
+    [IO.File]::WriteAllText((Join-Path $env:ENGINEERING_FAKE_GH_STATE 'published.marker'), 'published')
+    exit 0
+}
+exit 11
+'@
+        [IO.File]::WriteAllText((Join-Path $fakeBin 'fake-gh.ps1'), $fakeGh, [Text.UTF8Encoding]::new($false))
+        $fakeShim = "@pwsh -NoProfile -File `"%~dp0fake-gh.ps1`" %*`r`n@exit /b %ERRORLEVEL%`r`n"
+        [IO.File]::WriteAllText((Join-Path $fakeBin 'gh.cmd'), $fakeShim, [Text.ASCIIEncoding]::new())
+        $priorPath = $env:PATH
+        $priorGitHubToken = $env:GITHUB_TOKEN
+        $priorGhToken = $env:GH_TOKEN
+        $priorFakeState = $env:ENGINEERING_FAKE_GH_STATE
+        try {
+            $env:PATH = "$fakeBin$([IO.Path]::PathSeparator)$priorPath"
+            $env:ENGINEERING_FAKE_GH_STATE = $fakeState
+            $env:GITHUB_TOKEN = $null
+            $env:GH_TOKEN = 'fake-value'
+            $result = Invoke-JsonScript $publishScript @('-CandidateDirectory', $candidate.CandidateDirectory, '-Repository', 'example/engineering-project', '-Version', '1.2.3', '-CommitSha', '3333333333333333333333333333333333333333', '-Apply', '-Json')
+            Assert-Equal $result.ExitCode 0 $result.Raw
+            Assert-Equal $result.Json.state 'PUBLISHED' 'publisher did not finish the verified draft flow'
+            Assert-True (Test-Path -LiteralPath (Join-Path $fakeState 'published.marker') -PathType Leaf) 'publisher did not publish the verified draft'
+            Assert-Equal @(Get-ChildItem -LiteralPath $fakeState -File -Exclude 'published.marker').Count 3 'publisher uploaded the wrong asset set'
+        }
+        finally {
+            $env:PATH = $priorPath
+            $env:GITHUB_TOKEN = $priorGitHubToken
+            $env:GH_TOKEN = $priorGhToken
+            $env:ENGINEERING_FAKE_GH_STATE = $priorFakeState
         }
     }
 

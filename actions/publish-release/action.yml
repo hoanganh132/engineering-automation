@@ -1,0 +1,28 @@
+name: Publish immutable engineering release
+description: Verify candidate assets, create a draft release, download and verify it, then publish once.
+inputs:
+  candidate-directory:
+    description: Directory containing one ZIP, inventory.json, and checksums.txt
+    required: true
+  repository:
+    description: Owner and repository name
+    required: true
+  version:
+    description: Semantic version without a leading v
+    required: true
+  commit-sha:
+    description: Full commit SHA to tag
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: >-
+        & "$env:GITHUB_ACTION_PATH/Publish-EngineeringRelease.ps1"
+        -CandidateDirectory "${{ inputs.candidate-directory }}"
+        -Repository "${{ inputs.repository }}"
+        -Version "${{ inputs.version }}"
+        -CommitSha "${{ inputs.commit-sha }}"
+        -Apply
