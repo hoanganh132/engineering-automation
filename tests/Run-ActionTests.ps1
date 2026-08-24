@@ -71,6 +71,16 @@ function New-CandidatePackage {
 }
 
 try {
+    Invoke-Test 'missing manifest fails with canonical enrollment commands' {
+        $repo = New-TestDirectory
+        & git -C $repo init -b main | Out-Null
+        $result = Invoke-JsonScript $validateScript @('-RepositoryPath', $repo, '-ManifestPath', '.engineering/pipeline.json', '-Json')
+        Assert-Equal $result.ExitCode 2 $result.Raw
+        Assert-Equal $result.Json.ruleId 'ENROLLMENT_REQUIRED' 'missing manifest used the wrong rule'
+        Assert-Equal $result.Json.commands.claude '/engineering-project-bootstrap' 'Claude enrollment command is wrong'
+        Assert-Equal $result.Json.commands.codex '$engineering-project-bootstrap' 'Codex enrollment command is wrong'
+    }
+
     Invoke-Test 'validator accepts current allowlisted manifest' {
         $repo = New-EnrolledRepository
         $result = Invoke-JsonScript $validateScript @('-RepositoryPath', $repo, '-ManifestPath', '.engineering/pipeline.json', '-Json')

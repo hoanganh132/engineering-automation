@@ -11,6 +11,12 @@ Set-StrictMode -Version Latest
 function Stop-Validation {
     param([string]$RuleId, [string]$SafePath = '.engineering/pipeline.json')
     $result = [ordered]@{ schemaVersion = 1; state = 'REJECTED'; ruleId = $RuleId; path = $SafePath }
+    if ($RuleId -eq 'ENROLLMENT_REQUIRED') {
+        $result.commands = [ordered]@{
+            claude = '/engineering-project-bootstrap'
+            codex = '$engineering-project-bootstrap'
+        }
+    }
     if ($Json) { Write-EngineeringJson $result } else { $result }
     exit 2
 }
@@ -29,8 +35,11 @@ function Test-SafeOutputPath {
 
 try {
     $repository = Resolve-EngineeringRepository -TargetPath $RepositoryPath
-    try { $manifestFile = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $ManifestPath -MustExist }
+    try { $manifestFile = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $ManifestPath }
     catch { Stop-Validation -RuleId 'MANIFEST_PATH_INVALID' -SafePath $ManifestPath.Replace('\', '/') }
+    if (-not (Test-Path -LiteralPath $manifestFile -PathType Leaf)) {
+        Stop-Validation -RuleId 'ENROLLMENT_REQUIRED' -SafePath '.engineering/pipeline.json'
+    }
     try { $manifest = Get-Content -LiteralPath $manifestFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop }
     catch { Stop-Validation -RuleId 'MANIFEST_JSON_INVALID' -SafePath $ManifestPath.Replace('\', '/') }
 
