@@ -113,13 +113,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Checkout trusted automation
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: hoanganh132/engineering-automation
-          ref: ${{ inputs.automation_ref }}
-          path: .engineering-automation
-          persist-credentials: false
       - name: Set up Node.js
         if: needs.validate.outputs.profile == 'node'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -142,6 +135,13 @@ jobs:
         run: |
           $adapter = [IO.Path]::GetFullPath((Join-Path $env:GITHUB_WORKSPACE $env:PACKAGING_ADAPTER))
           & $adapter
+      - name: Checkout trusted automation
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: hoanganh132/engineering-automation
+          ref: ${{ inputs.automation_ref }}
+          path: .engineering-automation
+          persist-credentials: false
       - name: Create isolated candidate directory
         shell: pwsh
         env:

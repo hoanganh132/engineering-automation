@@ -206,6 +206,21 @@ Invoke-Test 'reusable release separates build and publication authority' {
     Assert-ExternalActionPins $text 'Release'
 }
 
+Invoke-Test 'release runs project adapters before mounting trusted automation in the caller workspace' {
+    $text = Get-RequiredText $releaseWorkflow
+    $build = Get-JobBlock $text 'build'
+    $verifyIndex = $build.IndexOf('name: Run validated verification adapter', [StringComparison]::Ordinal)
+    $packageAdapterIndex = $build.IndexOf('name: Run validated packaging adapter', [StringComparison]::Ordinal)
+    $automationCheckoutIndex = $build.IndexOf('name: Checkout trusted automation', [StringComparison]::Ordinal)
+    $centralPackagerIndex = $build.IndexOf('./.engineering-automation/actions/package-release', [StringComparison]::Ordinal)
+    Assert-True (
+        $verifyIndex -ge 0 -and
+        $verifyIndex -lt $packageAdapterIndex -and
+        $packageAdapterIndex -lt $automationCheckoutIndex -and
+        $automationCheckoutIndex -lt $centralPackagerIndex
+    ) 'Release must run project verification and packaging before mounting trusted automation beneath the caller workspace'
+}
+
 Invoke-Test 'caller templates pin and pass one automation ref' {
     $ci = Get-RequiredText $ciTemplate
     $release = Get-RequiredText $releaseTemplate
