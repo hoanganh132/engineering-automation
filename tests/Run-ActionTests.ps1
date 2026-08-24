@@ -281,6 +281,28 @@ exit 11
         Assert-True ($result.Raw -notlike "*$secret*") 'scanner echoed the synthetic secret'
         Assert-True (@($result.Json.findings.ruleId) -contains 'SECRET_PATTERN') 'secret rule id is missing'
     }
+
+    Invoke-Test 'public scanner skips ignored cache files but still scans force-added files' {
+        $scanRoot = New-TestDirectory -Prefix 'engineering-public-git-scan'
+        & git -C $scanRoot init -b main | Out-Null
+        [IO.File]::WriteAllText((Join-Path $scanRoot '.gitignore'), "tools/.cache/`n", [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $scanRoot 'README.md'), "public source`n", [Text.UTF8Encoding]::new($false))
+        $cacheRoot = Join-Path $scanRoot 'tools/.cache'
+        New-Item -ItemType Directory -Path $cacheRoot -Force | Out-Null
+        [IO.File]::WriteAllBytes((Join-Path $cacheRoot 'ignored.bin'), [byte[]]@(0, 1, 2, 3))
+        $clean = Invoke-JsonScript $scannerScript @('-Path', $scanRoot, '-Json')
+        Assert-Equal $clean.ExitCode 0 $clean.Raw
+        Assert-Equal $clean.Json.state 'CLEAN' 'scanner treated an ignored local cache as publishable source'
+
+        $secret = ('gh' + 'p_' + ('b' * 36))
+        $forced = Join-Path $cacheRoot 'forced.txt'
+        [IO.File]::WriteAllText($forced, $secret, [Text.UTF8Encoding]::new($false))
+        & git -C $scanRoot add -f -- 'tools/.cache/forced.txt'
+        $rejected = Invoke-JsonScript $scannerScript @('-Path', $scanRoot, '-Json')
+        Assert-Equal $rejected.ExitCode 2 $rejected.Raw
+        Assert-True (@($rejected.Json.findings.ruleId) -contains 'SECRET_PATTERN') 'scanner skipped a force-added ignored file'
+        Assert-True ($rejected.Raw -notlike "*$secret*") 'scanner echoed a force-added synthetic secret'
+    }
 }
 finally {
     foreach ($path in @($script:TempRoots)) {

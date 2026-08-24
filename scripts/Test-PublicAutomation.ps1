@@ -14,11 +14,51 @@ $rules = [ordered]@{
     USER_ABSOLUTE_PATH = ('(?i)([A-Z]:[\\/]Users[\\/][^\\/\s]+|' + [regex]::Escape($unixHomePrefix) + '[^/\s]+)')
 }
 
+function Get-PublicScanFiles {
+    param([Parameter(Mandatory)][string]$Root)
+    $topOutput = @(& git -C $Root rev-parse --show-toplevel 2>$null)
+    $topExit = $LASTEXITCODE
+    $top = $topOutput | Select-Object -First 1
+    if ($topExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($top) -and
+        [string]::Equals([IO.Path]::GetFullPath($top).TrimEnd('\', '/'), $Root.TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)) {
+        $startInfo = [Diagnostics.ProcessStartInfo]::new()
+        $startInfo.FileName = 'git'
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $startInfo.StandardOutputEncoding = [Text.UTF8Encoding]::new($false, $true)
+        $startInfo.StandardErrorEncoding = [Text.UTF8Encoding]::new($false, $true)
+        foreach ($argument in @('-C', $Root, 'ls-files', '--cached', '--others', '--exclude-standard', '-z')) {
+            $startInfo.ArgumentList.Add($argument)
+        }
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = $startInfo
+        try {
+            if (-not $process.Start()) { throw 'GIT_SCAN_ENUMERATION_FAILED' }
+            $stdout = $process.StandardOutput.ReadToEnd()
+            $null = $process.StandardError.ReadToEnd()
+            $process.WaitForExit()
+            if ($process.ExitCode -ne 0) { throw 'GIT_SCAN_ENUMERATION_FAILED' }
+        }
+        finally { $process.Dispose() }
+        foreach ($relative in @($stdout.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries))) {
+            $full = [IO.Path]::GetFullPath((Join-Path $Root $relative))
+            if (-not (Test-EngineeringPathUnderRoot -Root $Root -Path $full)) { throw 'GIT_SCAN_PATH_INVALID' }
+            Assert-EngineeringNoReparseChain -Root $Root -Path (Split-Path -Parent $full)
+            $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop
+            if (-not $item.PSIsContainer) { $item }
+        }
+        return
+    }
+    Get-ChildItem -LiteralPath $Root -Recurse -Force -File | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' }
+}
+
 try {
     $root = [IO.Path]::GetFullPath($Path)
     if (-not (Test-Path -LiteralPath $root -PathType Container)) { throw 'SCAN_ROOT_REQUIRED' }
     $findings = [Collections.Generic.List[object]]::new()
-    foreach ($file in Get-ChildItem -LiteralPath $root -Recurse -Force -File | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' }) {
+    foreach ($file in Get-PublicScanFiles -Root $root) {
         if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             $findings.Add([ordered]@{ ruleId = 'REPARSE_FILE'; path = [IO.Path]::GetRelativePath($root, $file.FullName).Replace('\', '/') })
             continue

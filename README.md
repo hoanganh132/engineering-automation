@@ -62,3 +62,4 @@ pwsh -NoProfile -File scripts/Test-PublicAutomation.ps1 -Path . -Json
 ```
 
 `tools/Install-Actionlint.ps1` installs pinned `actionlint` 1.7.12 into a caller-selected cache and verifies its release archive SHA-256 before use.
+`Test-PublicAutomation.ps1` scans tracked files plus untracked, non-ignored publication candidates. Git-ignored local caches are excluded, but force-added files remain in scope.
