@@ -15,6 +15,18 @@ function Stop-Validation {
     exit 2
 }
 
+function Test-SafeOutputPath {
+    param([string]$Path, [switch]$PowerShellFile)
+    $pattern = if ($PowerShellFile) {
+        '^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.ps1$'
+    }
+    else {
+        '^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$'
+    }
+    if ([string]::IsNullOrWhiteSpace($Path) -or $Path -notmatch $pattern) { return $false }
+    return @($Path.Split('/') | Where-Object { $_ -in @('', '.', '..') }).Count -eq 0
+}
+
 try {
     $repository = Resolve-EngineeringRepository -TargetPath $RepositoryPath
     try { $manifestFile = Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $ManifestPath -MustExist }
@@ -31,19 +43,19 @@ try {
     $verification = [string]$manifest.verificationAdapter
     $packaging = [string]$manifest.packagingAdapter
     try {
-        if ($verification.Contains('\') -or [IO.Path]::GetExtension($verification) -ne '.ps1') { throw 'invalid' }
+        if (-not (Test-SafeOutputPath -Path $verification -PowerShellFile)) { throw 'invalid' }
         [void](Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $verification -MustExist)
     }
     catch { Stop-Validation -RuleId 'ADAPTER_PATH_INVALID' -SafePath '.engineering/ci/verify.ps1' }
     try {
-        if ($packaging.Contains('\') -or [IO.Path]::GetExtension($packaging) -ne '.ps1') { throw 'invalid' }
+        if (-not (Test-SafeOutputPath -Path $packaging -PowerShellFile)) { throw 'invalid' }
         [void](Resolve-EngineeringRelativeFile -Repository $repository -RelativePath $packaging -MustExist)
     }
     catch { Stop-Validation -RuleId 'ADAPTER_PATH_INVALID' -SafePath '.engineering/ci/package.ps1' }
 
     $artifactRoot = [string]$manifest.artifactRoot
     try {
-        if ($artifactRoot.Contains('\')) { throw 'invalid' }
+        if (-not (Test-SafeOutputPath -Path $artifactRoot)) { throw 'invalid' }
         [void](Resolve-EngineeringRelativePath -Repository $repository -RelativePath $artifactRoot -ExpectedType Any)
     }
     catch { Stop-Validation -RuleId 'ARTIFACT_PATH_INVALID' -SafePath '.engineering/artifacts' }

@@ -97,6 +97,26 @@ try {
         Assert-Equal $result.Json.ruleId 'ADAPTER_PATH_INVALID' 'traversal used the wrong rule'
     }
 
+    Invoke-Test 'validator rejects control-character output injection before GITHUB_OUTPUT' {
+        $repo = New-EnrolledRepository
+        $injected = ".engineering/artifacts`nrunner=self-hosted"
+        $markerPath = Join-Path $repo '.engineering/pipeline.json'
+        $marker = Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json
+        $marker.artifactRoot = $injected
+        [IO.File]::WriteAllText($markerPath, (($marker | ConvertTo-Json -Depth 12) + "`n"), [Text.UTF8Encoding]::new($false))
+        $outputPath = Join-Path (New-TestDirectory -Prefix 'engineering-github-output') 'output.txt'
+        [IO.File]::WriteAllText($outputPath, '', [Text.UTF8Encoding]::new($false))
+        $priorOutput = $env:GITHUB_OUTPUT
+        try {
+            $env:GITHUB_OUTPUT = $outputPath
+            $result = Invoke-JsonScript $validateScript @('-RepositoryPath', $repo, '-ManifestPath', '.engineering/pipeline.json', '-Json')
+        }
+        finally { $env:GITHUB_OUTPUT = $priorOutput }
+        Assert-Equal $result.ExitCode 2 $result.Raw
+        Assert-Equal $result.Json.ruleId 'ARTIFACT_PATH_INVALID' 'control-character injection used the wrong rule'
+        Assert-Equal ([IO.File]::ReadAllText($outputPath)) '' 'validator wrote attacker-controlled output names'
+    }
+
     Invoke-Test 'validator rejects unsupported schema and profile' {
         $repo = New-EnrolledRepository
         Set-MarkerProperty $repo 'schemaVersion' 9
