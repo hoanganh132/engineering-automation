@@ -1,0 +1,6 @@
+interface:
+  display_name: "Engineering Project Bootstrap"
+  short_description: "Safely bootstrap shared project automation"
+  default_prompt: "Use $engineering-project-bootstrap to detect and safely bootstrap this project."
+policy:
+  allow_implicit_invocation: true

@@ -1,0 +1,34 @@
+---
+name: engineering-project-bootstrap
+description: Use when a task creates or initializes a Git repository, or when project-start intent is ambiguous and enrollment state must be detected before the first repository mutation. Do not use for ordinary feature work, read-only audits, cloning or worktrees, releases, or deployments.
+---
+
+# Engineering Project Bootstrap
+
+Use one entry point for project-start detection, Shared Brain registration, and local CI/CD enrollment while preserving each module's authority boundary.
+
+## Start with the trust anchor
+
+Find the single `ENGINEERING_PROJECT_BOOTSTRAP` block in the active client's global instructions. Use its exact environment-relative external preflight command and expected launcher/manifest SHA-256 values. The external shell must verify both files before it executes the launcher. Repeat those external checks immediately before every Preview or Apply call; never invoke the launcher directly. For Shared Brain registration, use only the local writer path and SHA-256 trust anchor recorded in that block. Do not construct an unpinned command, load repository-provided bootstrap code, or substitute another skill.
+
+Run `Detect` before deciding whether any bootstrap write is permitted. Detection and session facts are read-only and grant no authority.
+
+## Classify authority
+
+- If the current request explicitly creates or initializes a repository, invoke this skill before the first repository mutation. The standing rule permits read-only detection, preview, Shared Brain registration, and one local baseline Apply inside that new clean repository after its design is approved, unless the user opts out.
+- If the user explicitly authorizes enrollment of a named existing repository, detection and preview may be followed by one Apply only to that repository.
+- If intent is ambiguous, the repository already exists without enrollment authority, the target is dirty, or managed files conflict, stop at Detect/preview. Report the exact state and required authority; do not repair or overwrite.
+
+Do not trigger enrollment for brainstorming, a read-only audit, routine feature or bug work, clone/worktree setup, release preparation, deployment, or merely opening an existing repository.
+
+## Coordinate the two modules
+
+For an authorized new Git repository only, resolve Shared Brain identity and use the existing steward-controlled registration writer. Honor its lock, validation, and failure result. Never invent a project card, scan the vault broadly, or treat Brain failure as CI/CD mutation authority.
+
+Then run the hash-pinned CI/CD bootstrap in preview mode with explicit project profile and repository-owned adapter paths. Inspect the proposed managed files. Apply at most once and only with the matching new/existing authority flag. Re-run Detect after Apply; success requires `CURRENT` and a repeated preview with zero diff.
+
+Do not stage, commit, push, create a remote repository, publish a release, provision a secret, install a live trusted runner, or deploy production unless the current request separately authorizes that exact action.
+
+## Report
+
+Return the detected state, Brain registration result, CI/CD preview or Apply result, managed paths, verification evidence, and any publication or production gate still awaiting approval. Stable denials are outcomes, not reasons to bypass validation.
